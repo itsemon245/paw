@@ -438,6 +438,19 @@ fn rule_04a_agent_symlinks_and_workspace_parity() -> TestResult {
     Ok(())
 }
 
+fn has_frontmatter_key(text: &str, key: &str) -> bool {
+    let prefix = format!("{key}:");
+    text.strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .is_some_and(|(fm, _)| {
+            fm.lines().any(|line| {
+                line.trim_start()
+                    .strip_prefix(&prefix)
+                    .is_some_and(|v| !v.trim().is_empty())
+            })
+        })
+}
+
 #[test]
 fn rule_04b_rules_frontmatter_markdown_links_and_example_config() -> TestResult {
     let root = repo_root()?;
@@ -454,17 +467,7 @@ fn rule_04b_rules_frontmatter_markdown_links_and_example_config() -> TestResult 
     for rule_path in &rule_files {
         let rel = rel_unix(&root, rule_path)?;
         let text = fs::read_to_string(rule_path)?;
-        let valid_frontmatter = text
-            .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))
-            .is_some_and(|(fm, _)| {
-                fm.lines().any(|line| {
-                    line.trim_start()
-                        .strip_prefix("description:")
-                        .is_some_and(|v| !v.trim().is_empty())
-                })
-            });
-        if !valid_frontmatter {
+        if !has_frontmatter_key(&text, "description") {
             violations.push(format!(
                 "{rel}: missing YAML frontmatter with non-empty `description:`"
             ));
@@ -478,9 +481,29 @@ fn rule_04b_rules_frontmatter_markdown_links_and_example_config() -> TestResult 
         }
     }
 
+    let mut skill_files = Vec::new();
+    collect_files(&root.join(".agents/skills"), "md", &mut skill_files)?;
+    assert!(
+        !skill_files.is_empty(),
+        ".agents/skills must contain skill markdown files"
+    );
+    for skill_path in &skill_files {
+        let rel = rel_unix(&root, skill_path)?;
+        let text = fs::read_to_string(skill_path)?;
+        if !has_frontmatter_key(&text, "name") || !has_frontmatter_key(&text, "description") {
+            violations.push(format!(
+                "{rel}: missing YAML frontmatter with non-empty `name:` and `description:`"
+            ));
+        }
+        if !agents_md.contains(&rel) {
+            violations.push(format!("AGENTS.md: missing link to `{rel}`"));
+        }
+    }
+
     let mut md_files = vec![root.join("AGENTS.md"), root.join("README.md")];
     collect_files(&root.join("docs"), "md", &mut md_files)?;
     md_files.extend(rule_files);
+    md_files.extend(skill_files);
     for md_path in md_files {
         let rel = rel_unix(&root, &md_path)?;
         let Some(parent) = md_path.parent() else {

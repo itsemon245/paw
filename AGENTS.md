@@ -73,3 +73,8 @@ Read the relevant rule before editing code in its scope:
 - [04-logging-and-secrets.md](.agents/rules/04-logging-and-secrets.md) — Structured `tracing` fields, secret redaction, never log tokens/payloads.
 - [05-testing-and-verification.md](.agents/rules/05-testing-and-verification.md) — Deterministic tests, regression tests, strict assertions, no weakened tests.
 - [06-security-and-self-evolution.md](.agents/rules/06-security-and-self-evolution.md) — Policy kernel invariants, protected paths, and security advisories.
+
+## Agent Skills (`.agents/skills/`)
+
+- [review/SKILL.md](.agents/skills/review/SKILL.md) — `/review`: independent pre-PR audit (idioms, crate boundaries, policy/taint security, logging, tests) before pushing.
+- [commit/SKILL.md](.agents/skills/commit/SKILL.md) — `/commit`: focused per-intent staging and Conventional Commits messages without attribution trailers.
