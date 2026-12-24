@@ -1,0 +1,26 @@
+# paw
+
+A local-first, Linux-native personal AI daemon (`pawd`) and CLI (`paw`) designed to evolve in two stages:
+
+1. **Immediate Goal (`v0.1`):** A lightweight, 24/7 autonomous workflow agent that monitors your ecosystem, takes safe non-destructive actions in the background, runs isolated coding/testing tasks, and reports progress + asks for 1-tap approvals over remote chat.
+2. **Ultimate Goal (`v1.0+`):** A real-time, low-latency second brain deeply integrated into your Linux desktop (Wayland/Hyprland, PipeWire, voice, webcam perception, and an AR overlay canvas) that continuously learns and eventually runs fully locally.
+
+Once the core runtime and guardrails are live, `paw` itself will be used to help develop, test, and extend this repository through isolated worktrees and PR review.
+
+## Documentation Index
+
+| Document | Purpose |
+| :--- | :--- |
+| [docs/VISION.md](docs/VISION.md) | The ultimate long-term ambition, design philosophy, and target capabilities. |
+| [docs/IMMEDIATE_GOAL.md](docs/IMMEDIATE_GOAL.md) | Scope, workflows, guardrails, and success criteria for the immediate `v0.1` 24/7 agent. |
+| [docs/SPEC.md](docs/SPEC.md) | Technical architecture and implementation spec — built for `v0.1` with clean extension seams for the ultimate vision. |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Phased execution plan from `v0.1` daemon through self-hosting, desktop integration, AR, and local LLMs. |
+| [CHECKLIST.md](CHECKLIST.md) | Actionable, ordered implementation checklist to track progress. |
+
+## Core Design Principles
+
+- **Core is tiny; everything else is a plugin.** Triggers, chat channels, external integrations, model providers, and desktop nodes all plug into one small Rust core over stable contracts (in-process traits or out-of-process MCP / JSON-RPC).
+- **Guardrails live in code, not prompts.** Every tool declares a risk tier enforced deterministically by a policy engine before execution.
+- **Event-driven, not polling-heavy.** Cheap local watchers run 24/7; LLMs wake only when needed.
+- **Model-agnostic from day one.** Start with frontier models and existing coding agents; swap in local models (`llama.cpp`, `vLLM`, ONNX) without rewriting workflows.
+- **Safe self-evolution.** The agent can build new plugins, synthesize skills, and open tested PRs against its own repo — never silently mutating its running binary or security kernel.

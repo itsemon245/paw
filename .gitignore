@@ -1,0 +1,43 @@
+# Build artifacts
+/target/
+/dist/
+/build/
+*.o
+*.so
+*.dylib
+*.dll
+
+# Go / Python / Node (for polyglot plugins)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+
+# Local runtime state & databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/state/
+/data/
+/logs/
+/worktrees/
+
+# Secrets & local config overrides
+.env
+.env.*
+!.env.example
+config.local.toml
+secrets/
+*.age.key
+*.pem
+*.key
+
+# Editor & OS junk
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/

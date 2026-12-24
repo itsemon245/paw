@@ -1,0 +1,91 @@
+# Project Roadmap
+
+This roadmap sequences the project so every milestone delivers real daily utility while progressively unlocking the [Ultimate Vision](VISION.md).
+
+---
+
+## Phase 0 — Decisions & Workspace Bootstrap
+**Goal:** Lock core choices and lay down a clean, testable Rust Cargo workspace.
+
+- Finalize project name, GitHub remote, primary chat surface, initial LLM provider(s), and 24/7 host target.
+- Initialize Cargo workspace with the crate boundaries defined in [docs/SPEC.md](SPEC.md).
+- Set up CI/local verification script (`fmt`, `clippy`, `test`), config schema, and structured logging.
+
+**Exit criteria:** `cargo test --workspace` passes and `pawd --self-check` starts cleanly with a no-op config.
+
+---
+
+## Phase 1 (`v0.1`) — 24/7 Autonomous Core & Reference Plugins *(Immediate Goal)*
+**Goal:** Ship a lightweight, always-on personal helper agent running 24/7 with remote control, hard guardrails, and a modular plugin architecture.
+
+### Milestone 1.1 — Kernel, Store & Policy Engine
+- `paw-core` domain contracts (`Event`, `Job`, `ToolSpec`, `RiskTier`, `TrustLevel`).
+- `paw-policy` security kernel: risk-tier enforcement, `ExternalUntrusted` taint rules, protected path guards, secret redaction, single-use approval tokens, and unit tests for every security invariant.
+- `paw-store` SQLite persistence (WAL mode) for events, durable jobs, job steps, approvals, and basic memory.
+
+### Milestone 1.2 — Runtime, Model Router & Remote Control
+- `paw-llm` provider-agnostic router (`fast` / `balanced` / `reasoning` / `coding` profiles).
+- `paw-runtime` event bus, cron scheduler, deterministic fast-path router, durable job state machine, and built-in ReAct tool loop.
+- `paw-channels` primary remote chat adapter (live-updating job cards + inline `[Approve]` / `[Reject]` buttons + `/status`, `/jobs`, `/cancel`, `/steer`) plus `paw` local CLI.
+
+### Milestone 1.3 — Plugin Runtime & Three Reference Plugins
+- `paw-plugins` native registry + out-of-process **MCP (stdio / Unix socket)** plugin host so new integrations can be added in any language without touching core.
+- Reference Plugin A: **Personalized Briefing** (cron + RSS/feeds + memory-based filtering).
+- Reference Plugin B: **Slack Triage & Background Orchestrator** (Socket Mode listener + fast filter + urgency triage + draft/investigate + approval-gated replies).
+- Reference Plugin C: **Isolated Worktree Runner** (`git worktree` isolation + merge-to-staging + test runner + diff report + approval-gated push + optional CLI coding-agent delegation).
+
+### Milestone 1.4 — 24/7 Operations & Hardening
+- `systemd` service unit + watchdog + safe atomic rollout/rollback script (`deploy/rollout.sh`).
+- Daily spend/token caps, timeout handling, retry/backoff, and soak testing for 7 days of real daily use.
+
+**Exit criteria:** All criteria in [docs/IMMEDIATE_GOAL.md](IMMEDIATE_GOAL.md#definition-of-done-for-v01) pass in daily use.
+
+---
+
+## Phase 2 (`v0.2`) — Self-Hosting, Second-Brain Memory & Ecosystem Expansion
+**Goal:** Put the agent to work improving its own codebase and deepen memory + integrations.
+
+- **Self-Hosting Milestone:** Register this repository as a managed workspace; enforce protected kernel paths (`paw-policy/`, `deploy/`); let the agent implement new plugins and fixes via worktree PRs + CI gates.
+- **Hybrid Memory Upgrade:** Add `sqlite-vec` embeddings + FTS5 hybrid search, human-editable Markdown projections (`profile.md`, `interests.md`, `projects/*.md`), and nightly background memory consolidation ("sleep pass").
+- **Workflow Expansion (via MCP / plugins):** Add additional personal integrations as needed (GitHub/GitLab PRs & CI, Email/Calendar, Linear/Jira, Homelab health checks, custom CLI tools).
+- **Split-Node Protocol (`paw-node`):** Add authenticated remote node registration (over Tailscale/WireGuard) so `pawd` can run 24/7 on an always-on host while dispatching desktop-local tools to your Linux PC when online.
+
+**Exit criteria:** The agent routinely ships small reviewed PRs to its own repo and connects smoothly to additional integrations via config/MCP without core changes.
+
+---
+
+## Phase 3 (`v0.5`) — Linux Desktop Nervous System & Real-Time Voice
+**Goal:** Bridge the always-on brain into your live Linux/Hyprland desktop with sub-second responsiveness.
+
+- **Desktop Node (`node:desktop`):**
+  - Hyprland IPC (`socket2.sock`) `EventSource` for real-time window/workspace/focus context.
+  - D-Bus & AT-SPI2 semantic UI inspection tools.
+  - PipeWire screen capture (on-demand frame + change detection via DMA-BUF/shared memory).
+  - Controlled input actions (`hyprctl` dispatchers, D-Bus actions, `uinput` / Wayland virtual input with strict guardrails).
+- **Wayland Overlay HUD (v1):** Transparent `wlr-layer-shell` status & approval overlay so confirmations, live job progress, and agent focus indicators appear natively on your monitor without switching windows.
+- **Local Voice Loop:** Always-on Silero VAD + fast local STT (`whisper.cpp` / Parakeet / Moonshine) + streaming TTS with barge-in; fast-path router executes common desktop reflexes locally in <150ms.
+
+**Exit criteria:** You can talk to your PC, see instant overlay feedback, and have the agent understand your current screen/window context with negligible overhead.
+
+---
+
+## Phase 4 (`v0.8`) — Webcam Perception & Augmented Reality Virtual Canvas
+**Goal:** Turn your webcam and monitor into a shared, low-latency interactive visual canvas.
+
+- **Webcam CV Pipeline:** Local ONNX/MediaPipe pipeline for presence detection, hand/pointing gestures, gaze estimation, and physical-object/whiteboard capture.
+- **GPU AR Canvas (`wgpu` + `wlr-layer-shell`):** Full-screen click-through transparent GPU layer rendering spatial annotations, UI element callouts, floating context cards, and gesture-driven controls at native refresh rate.
+- **Multimodal Grounding:** Combine screen state + webcam visual input + voice ("explain what I'm pointing at", "pin this reference beside my editor").
+
+**Exit criteria:** Stable 60fps click-through AR overlay driven by real-time agent events and webcam/voice cues without interfering with normal tiled desktop workflows.
+
+---
+
+## Phase 5 (`v1.0`) — Local-First Brain & Continuous Personalization
+**Goal:** Transition from cloud frontier dependence to fully local intelligence as hardware and models mature.
+
+- Route `fast`, `embed`, and vision-perception profiles 100% locally (`llama.cpp` / `vLLM` / ONNX).
+- Add offline benchmark suite from anonymized/redacted historical jobs to evaluate local open-weight models against frontier baselines before promoting them.
+- Optional LoRA / preference-tuning pipeline over curated personal interaction traces (strictly opt-in, privacy-scrubbed).
+- Autonomous skill synthesis: agent extracts repeated multi-step runs into deterministic skills/tools to cut latency and token use over time.
+
+**Exit criteria:** Full daily operation works offline/locally on your own hardware with optional frontier fallback only when explicitly desired.

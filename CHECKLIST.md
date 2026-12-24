@@ -1,0 +1,125 @@
+# Implementation Checklist
+
+Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/SPEC.md](docs/SPEC.md).
+
+---
+
+## Phase 0: Decisions & Workspace Bootstrap
+
+- [x] Choose final project name and rename local directory / binary names (`paw`, `pawd`)
+- [ ] Create GitHub repository, push initial docs, and configure branch protection on `main`
+- [ ] Pick primary remote chat surface for `v0.1` (default recommendation: Telegram Bot)
+- [ ] Pick initial LLM provider(s) for `fast` / `balanced` / `coding` profiles
+- [ ] Decide initial 24/7 host (main Linux PC vs. always-on Linux box / homelab)
+- [ ] Initialize Rust Cargo workspace (`Cargo.toml` + `crates/*` + `plugins/*` skeleton)
+- [ ] Add `config.example.toml` with strongly typed config loader (`serde` + `toml` + env secret resolution)
+- [ ] Set up structured logging (`tracing` + `tracing-subscriber`) and secret-redaction filter
+- [ ] Add local verification script / Makefile (`cargo fmt --check`, `cargo clippy`, `cargo test`)
+
+---
+
+## Phase 1 (`v0.1`): 24/7 Autonomous Core & Reference Plugins
+
+### 1.1 Core Contracts, Policy Kernel & Persistence
+- [ ] **`paw-core`**: Define `Event`, `TrustLevel`, `Job`, `JobStatus`, `JobStep`, `ToolSpec`, `RiskTier`, `ApprovalRequest`, `ApprovalDecision`
+- [ ] **`paw-policy`**: Implement deterministic `PolicyEngine::authorize()`
+  - [ ] Risk-tier defaults (`Tier0` auto, `Tier1` auto+log, `Tier2` approval, `Tier3` deny/override)
+  - [ ] Taint rule: jobs touching `ExternalUntrusted` data can never auto-execute `Tier2`/`Tier3` tools
+  - [ ] Protected path guards (`crates/paw-policy/**`, `deploy/**`, `~/.ssh`, `.env*`, secret files)
+  - [ ] Single-use, time-bounded approval tokens bound to `(job_id, tool_name, args_hash)`
+  - [ ] Per-job & daily token/spend/step/wall-clock budget enforcement
+  - [ ] Secret redaction utility for logs, memory, and outbound chat messages
+  - [ ] Security invariant test suite proving prompt-injected / tainted jobs cannot bypass approval
+- [ ] **`paw-store`**: SQLite store (WAL mode + versioned migrations)
+  - [ ] Tables: `events`, `jobs`, `job_steps`, `approvals`, `memory_facts`, `seen_items`, `audit_log`
+  - [ ] FTS5 virtual table for fast keyword recall over memory & past jobs
+  - [ ] Crash-recovery query for interrupted `running` jobs on startup
+
+### 1.2 Runtime, Model Router & Remote Control
+- [ ] **`paw-llm`**: Implement `ModelProvider` trait + profile router (`fast`, `balanced`, `reasoning`, `coding`)
+  - [ ] Primary frontier API adapter (tool calling + streaming + usage accounting)
+  - [ ] OpenAI-compatible adapter (works immediately for local `llama.cpp` / `vLLM` / Ollama)
+- [ ] **`paw-runtime`**:
+  - [ ] Typed async Event Bus (`tokio::sync::broadcast` / bounded channels + persistence + dedupe)
+  - [ ] Cron scheduler emitting `SystemInternal` events
+  - [ ] Deterministic Fast-Path Router (filter/drop/direct-execute before waking any LLM)
+  - [ ] Durable Job Runner state machine (`queued → running → waiting_approval → completed/failed/cancelled`)
+  - [ ] Built-in ReAct / tool-calling `AgentExecutor` loop with policy interception
+  - [ ] `ExternalCliExecutor` wrapper (runs external CLI coding agents in isolated worktree with timeout & streamed logs)
+- [ ] **`paw-channels`**:
+  - [ ] Define `UiSurface` trait (notifications, editable live job progress cards, inline approval cards, inbound commands)
+  - [ ] Implement primary remote chat adapter (e.g., Telegram) restricted strictly to owner's verified user/chat ID
+  - [ ] Support commands: freeform prompt, `/jobs`, `/status <id>`, `/logs <id>`, `/cancel <id>`, `/steer <id> <msg>`, `/brief`
+- [ ] **`paw-cli` (`paw`) & `paw-daemon` (`pawd`)**:
+  - [ ] Local Unix socket control API between `paw` and `pawd`
+  - [ ] `pawd --self-check` health verification mode
+  - [ ] `paw status`, `jobs`, `logs`, `approve`, `reject`, `run`
+
+### 1.3 Plugin Runtime & Reference Plugins
+- [ ] **`paw-plugins`**:
+  - [ ] Native Rust plugin trait + registry (decoupled from `paw-runtime`)
+  - [ ] Out-of-process **MCP client** (stdio + Unix socket transport) with declarative `config.toml` registration and per-tool risk-tier overrides
+  - [ ] Verify core compiles and runs with zero plugins enabled
+- [ ] **Plugin 1 — Personalized Briefing (`plugins/briefing`)**:
+  - [ ] Configurable RSS/Atom + GitHub/HN feed fetcher with SQLite deduplication (`seen_items`)
+  - [ ] Load personal interest profile (`memory/interests.md`) for ranking & filtering
+  - [ ] Cron schedule (morning/evening) + on-demand `/brief` command
+- [ ] **Plugin 2 — Slack Listener & Orchestrator (`plugins/slack`)**:
+  - [ ] Slack Socket Mode WebSocket listener emitting `ExternalUntrusted` events
+  - [ ] Deterministic pre-filter (mentions, DMs, watched channels/keywords, bot/noise suppression)
+  - [ ] Triage job: classify urgency, ping owner for urgent items, draft replies, or spawn isolated Tier 0/1 investigation jobs
+  - [ ] `slack.post_message` / `slack.reply_thread` gated at `Tier2ExternalEffect`
+- [ ] **Plugin 3 — Isolated Worktree Runner (`plugins/worktree-runner`)**:
+  - [ ] Repo allowlist validation (`allowed_repos` in config)
+  - [ ] Isolated `git worktree` creation under `<state_dir>/worktrees/<job_id>/` (never touching active workspace)
+  - [ ] Automated branch merge into staging + conflict detection (optional `ExternalCliExecutor` conflict resolution)
+  - [ ] Configurable per-repo test/build command execution with live progress streaming to chat
+  - [ ] Concise diff + test report + `Tier2` approval gate before `git push`
+  - [ ] Guaranteed worktree cleanup on completion, rejection, or timeout
+
+### 1.4 Deployment & 24/7 Soak Test
+- [ ] Add `deploy/pawd.service` (`systemd` unit with restart policy & hardened environment)
+- [ ] Add `deploy/rollout.sh` (build → `--self-check` → atomic symlink swap → restart → auto-rollback on failed healthcheck)
+- [ ] Run continuously for 7 days in real workflow; tune noise filters, budgets, and prompt templates
+
+---
+
+## Phase 2 (`v0.2`): Self-Hosting, Memory & Extensibility
+
+- [ ] Register this repository in `allowed_repos` with `protected` path rules enabled
+- [ ] Complete first end-to-end self-improvement PR authored by the agent in an isolated worktree (passes `fmt` + `clippy` + `test`, merged by human)
+- [ ] Add `sqlite-vec` vector indexing + hybrid FTS5/vector memory retrieval
+- [ ] Add human-editable Markdown memory projections (`profile.md`, `interests.md`, `projects/*.md`, `people.md`)
+- [ ] Implement nightly memory consolidation job ("sleep pass")
+- [ ] Add `paw-node` remote node protocol (authenticated RPC over Tailscale/WireGuard) for 24/7 Core + Desktop split
+- [ ] Connect 2+ additional personal workflow integrations via MCP plugins (e.g., GitHub/GitLab, Email, Calendar, Linear, Homelab monitor)
+
+---
+
+## Phase 3 (`v0.5`): Linux Desktop Nervous System & Voice
+
+- [ ] Build `node:desktop` daemon connecting to `pawd`
+- [ ] Hyprland IPC (`socket2.sock`) `EventSource` + window/workspace inspection tools
+- [ ] D-Bus & AT-SPI2 semantic desktop inspection tools
+- [ ] PipeWire screen & audio stream pipeline (separate binary/DMA-BUF data plane)
+- [ ] Controlled desktop actions (`hyprctl`, D-Bus, `uinput`/Wayland virtual input with policy guardrails)
+- [ ] Wayland `wlr-layer-shell` overlay HUD v1 (live status, notifications, quick approval prompts)
+- [ ] Local voice loop: Silero VAD + fast local STT + streaming TTS + <150ms fast-path reflexes
+
+---
+
+## Phase 4 (`v0.8`): Webcam Perception & AR Virtual Canvas
+
+- [ ] Webcam capture + local ONNX/MediaPipe hand, gaze, and presence pipeline
+- [ ] GPU-accelerated `wgpu` + `wlr-layer-shell` click-through AR overlay canvas
+- [ ] Camera-to-screen spatial calibration & jitter smoothing
+- [ ] Multimodal grounding combining active desktop state + webcam visual context + voice
+
+---
+
+## Phase 5 (`v1.0`): Local-First Brain & Continuous Learning
+
+- [ ] Move `fast`, `embed`, and vision-perception profiles to 100% local inference
+- [ ] Build replay/eval benchmark suite from redacted historical jobs to benchmark local models
+- [ ] Implement autonomous skill extraction (turning recurring multi-step jobs into deterministic tools/skills)
+- [ ] Optional privacy-scrubbed local fine-tuning / LoRA pipeline when local hardware & models justify it

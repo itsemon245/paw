@@ -1,0 +1,321 @@
+# Technical Specification: Modular Core & v0.1 Architecture
+
+This document defines the architecture for achieving the [Immediate Goal](IMMEDIATE_GOAL.md) (`v0.1`) while establishing the exact modular boundaries needed to grow into the [Ultimate Vision](VISION.md) without rewriting the core.
+
+---
+
+## 1. High-Level System Architecture
+
+The system follows a **Microkernel + Nodes + Plugins** design:
+
+- **Core Daemon (`pawd`)**: A single small, compiled **Rust** binary owning the event bus, durable job engine, policy kernel, memory store, model router, and plugin registry. It knows *nothing* specific about Slack, Telegram, Git, RSS, or Hyprland.
+- **Plugins / Connectors**: Independent adapters that attach to `pawd` either as **in-process Rust crates** (zero overhead) or **out-of-process workers over MCP / JSON-RPC over stdio or Unix sockets** (write integrations in Rust, Go, Python, or TypeScript with zero core recompilation).
+- **Nodes** *(seam for 24/7 + Desktop split)*: Remote or local capability hosts that expose machine-specific tools and streams to `pawd` over an authenticated RPC link (Unix socket locally, mTLS/Noise over Tailscale/WireGuard remotely).
+
+```text
+                       ┌───────────────────────────────────────────┐
+                       │         USER INTERACTION SURFACES         │
+                       │  v0.1: Telegram / Matrix / CLI (`paw`)    │
+                       │  Future: Wayland HUD / Voice / AR Canvas  │
+                       └─────────────────────┬─────────────────────┘
+                                             │ Channel / Surface API
+┌────────────────────────────────────────────▼────────────────────────────────────────────┐
+│                                 CORE DAEMON (pawd - Rust)                               │
+│                                                                                         │
+│  ┌──────────────┐   ┌────────────────────┐   ┌───────────────────┐   ┌───────────────┐  │
+│  │  Event Bus   │──▶│ Fast-Path Router   │──▶│  Job Engine &     │──▶│ Policy Kernel │  │
+│  │ (Typed Bus + │   │ (Rules, Filters,   │   │  Agent Runtime    │   │ (Risk Tiers,  │  │
+│  │  Scheduler)  │   │  Local Reflexes)   │   │ (Durable SQLite   │   │  Taint Rules, │  │
+│  └──────▲───────┘   └────────────────────┘   │  State Machine)   │   │  Approvals)   │  │
+│         │                                    └─────────┬─────────┘   └───────┬───────┘  │
+│         │           ┌────────────────────┐             │                     │          │
+│         │           │  Memory Subsystem  │◀────────────┤                     │          │
+│         │           │ (SQLite+FTS5+Vec + │             ▼                     ▼          │
+│         │           │  Markdown Views)   │   ┌───────────────────┐   ┌───────────────┐  │
+│         │           └────────────────────┘   │ Model & Executor  │   │ Plugin & Node │  │
+│         │                                    │ Router (Frontier, │   │ Registry      │  │
+│         │                                    │ Local LLM, CLI)   │   │ (Native, MCP, │  │
+│         │                                    └───────────────────┘   │  Remote Node) │  │
+└─────────┼────────────────────────────────────────────────────────────────────┬──────────┘
+          │ EventSource streams                                                │ Tool Calls
+    ┌─────┴─────────────────────────────┐           ┌──────────────────────────┴──────────┐
+    │       v0.1 PLUGINS / ADAPTERS     │           │      FUTURE NODES & MODALITIES      │
+    │ • Cron / RSS / News Briefing      │           │ • Desktop Node (Hyprland IPC,       │
+    │ • Slack Socket Mode Listener      │           │   AT-SPI2, D-Bus, PipeWire, uinput) │
+    │ • Git Worktree & Test Runner      │           │ • Voice Pipeline (VAD / STT / TTS)  │
+    │ • Any future MCP / CLI connector  │           │ • Webcam CV + wgpu AR Layer-Shell   │
+    └───────────────────────────────────┘           └─────────────────────────────────────┘
+```
+
+### Why Rust for the Core?
+1. **Tiny 24/7 footprint:** Idle daemon runs in ~10–25 MB RAM as a single static-ish binary under `systemd`.
+2. **Future-proof for real-time desktop/AR:** When Phase 3–4 adds PipeWire DMA-BUF, Wayland `smithay-client-toolkit`, `wgpu`, `uinput`, and native bindings to `whisper.cpp` / `llama.cpp` / ONNX Runtime, they live natively in the same language with no CGO or GC pause jitter.
+3. **Polyglot edges:** Because out-of-process plugins speak MCP / JSON-RPC, quick integrations or ML experiments can still be written in Go, Python, or TypeScript anytime.
+
+---
+
+## 2. Core Primitives & Extension Contracts
+
+Every capability in the entire system reduces to **six core traits / contracts**. Keeping these six interfaces small and stable is what makes the system endlessly extensible.
+
+### 2.1 `EventSource` (Triggers & Sensors)
+Anything that observes the world and emits typed `Event` envelopes onto the internal bus.
+
+```rust
+pub enum TrustLevel {
+    OwnerDirect,      // Direct message/command from the owner (authenticated chat/CLI/voice)
+    SystemInternal,   // Scheduler tick, daemon lifecycle, local OS signal
+    ExternalUntrusted // Slack message from others, RSS item, webhook, webpage, PR comment
+}
+
+pub struct Event {
+    pub id: EventId,
+    pub source: String,          // e.g., "cron.morning_briefing", "slack.message", "hyprland.focus"
+    pub kind: String,            // typed event name
+    pub trust: TrustLevel,       // propagated as taint into any spawned job!
+    pub timestamp: DateTime<Utc>,
+    pub payload: serde_json::Value,
+    pub dedupe_key: Option<String>,
+}
+```
+
+- **v0.1 sources:** `cron`, `slack_socket`, `chat_inbound`, `git_poll` (or webhook).
+- **Ultimate vision sources:** `hyprland_ipc` (`socket2.sock`), `dbus_notify`, `voice_vad`, `webcam_gesture`. Same bus, same `Event` struct.
+
+### 2.2 `Tool` (Capabilities & Actions)
+Every action the agent can take is a declared `Tool` with explicit safety metadata.
+
+```rust
+pub enum RiskTier {
+    Tier0ReadOnly,         // Fetch, search, read, inspect
+    Tier1IsolatedWrite,    // Write agent memory, create worktree, run local tests, create draft
+    Tier2ExternalEffect,   // Send Slack msg, git push, merge remote, create PR, call mutating API
+    Tier3Destructive,      // rm, force-push, prod infra, protected policy/auth files
+}
+
+pub struct ToolSpec {
+    pub name: String,                  // namespaced: "git.worktree_merge", "slack.post_message"
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    pub risk_tier: RiskTier,
+    pub supports_dry_run: bool,
+    pub required_node: Option<String>, // e.g., Some("desktop") for Hyprland tools
+}
+```
+
+### 2.3 `PolicyEngine` (The Immutable Security Kernel)
+**No tool executes without passing through `PolicyEngine::authorize(...)`.**
+
+The policy engine evaluates:
+1. **Tool Risk Tier** (`Tier0`..`Tier3`).
+2. **Job Taint / Trust Level** (`TrustLevel`):
+   - *Hard rule:* If a job was triggered by or ingested `ExternalUntrusted` data (e.g., a Slack message from someone else or an RSS article), **Tier 2 and Tier 3 actions can never auto-execute**, even if a user-configured rule normally relaxes a Tier 2 tool. They *always* require an explicit out-of-band approval token signed/confirmed by the owner on an `OwnerDirect` channel.
+3. **Path / Target Guards:**
+   - Protected paths (e.g., `crates/paw-policy/`, auth configs, `~/.ssh`, `.env` secrets) are automatically elevated to `Tier3Destructive` (or read-blocked).
+   - Git operations must target registered workspace roots and run inside managed worktrees for mutations.
+4. **Rate & Budget Limits:** Per-job token budget, max tool calls, max wall-clock time, and daily API spend cap.
+5. **Approval Tokens:** When `PolicyDecision::RequireApproval(ApprovalRequest)` is returned, the Job Engine pauses the job in `waiting_approval`, renders a concise preview/diff to the owner's `UiSurface`, and resumes only when a valid, single-use, time-bounded approval for that exact `(job_id, tool_name, args_hash)` arrives from the owner.
+
+### 2.4 `UiSurface` (Chat Channels & Future HUDs)
+Abstracts where the owner interacts with the agent:
+
+- Receives owner commands and approval decisions (`approve <id>`, `reject <id>`, `steer <id> <text>`, `cancel <id>`).
+- Renders:
+  - Plain notifications / briefings.
+  - Live-updating job progress cards (edited in place on Telegram/Matrix/Slack rather than spamming 20 messages).
+  - Interactive Approval Cards (summary + diff snippet + `[Approve]` / `[Reject]` / `[Edit]` controls).
+- **v0.1 surfaces:** Telegram Bot (or Matrix) + local CLI (`paw`).
+- **Ultimate vision surfaces:** Wayland `wlr-layer-shell` overlay HUD + Voice TTS/STT.
+
+### 2.5 `ModelProvider` & `AgentExecutor` (Swappable Brains)
+Decouples *how reasoning happens* from the daemon:
+
+1. **`ModelProvider`** (OpenAI-compatible / Anthropic / Gemini / local `llama.cpp` / `vLLM` / Ollama):
+   - Configured by **capability profile** (`fast`, `balanced`, `reasoning`, `coding`, `embed`), never hardcoded to one vendor model name.
+   - Moving to local models later is changing `profiles.fast = "local-qwen"` in `config.toml`.
+2. **`AgentExecutor`** (how a job runs):
+   - `BuiltinToolLoop`: lightweight Rust ReAct/tool-calling loop using `ModelProvider` + registered `Tool`s (best for briefings, Slack triage, quick orchestration).
+   - `ExternalCliExecutor`: spawns an external coding agent CLI (e.g., Claude Code, Codex, or custom runner) inside a restricted worktree/sandbox for complex multi-file coding tasks, streaming progress back to the Job Engine and returning only the resulting diff + test output for approval.
+
+### 2.6 `PluginHost` (In-Process + Out-of-Process MCP)
+To make adding new integrations effortless:
+- **Tier A — Native Rust plugins:** Compiled in or registered in `crates/plugins/*` for core/high-frequency capabilities (scheduler, git worktree, future Hyprland/PipeWire).
+- **Tier B — Out-of-process MCP / JSON-RPC plugins:** Declared declaratively in `config.toml` (command, args, env, allowed risk ceiling, timeout). Any standard **MCP server** (existing community servers or tiny custom Python/Go/TS scripts you write in 30 minutes) works immediately as a first-class tool provider — still governed by the exact same `PolicyEngine`!
+
+```toml
+# Example declarative plugin registration in config.toml
+[[plugins.mcp]]
+name = "github"
+command = "github-mcp-server"
+transport = "stdio"
+max_risk_tier = "tier2_external"
+# Override specific tools to enforce stricter approval
+[plugins.mcp.tool_overrides]
+"github.merge_pull_request" = "tier2_external"
+"github.delete_branch" = "tier3_destructive"
+```
+
+---
+
+## 3. Durable Job State Machine & Fast-Path Routing
+
+### Two-Speed Dispatch
+When an `Event` arrives on the Event Bus:
+1. **Deterministic Rules / Fast-Path Router** evaluates first (microseconds, zero LLM tokens):
+   - Deduplicates repeated events.
+   - Drops irrelevant noise (e.g., muted Slack channels, non-matching keywords).
+   - Executes pure deterministic actions directly if configured (e.g., local reflex or direct CLI command).
+   - Only spawns a **Job** when reasoning or multi-step workflow execution is actually required.
+
+### Durable Job Lifecycle (SQLite)
+Every non-trivial task becomes a persisted `Job`:
+
+```text
+  queued ──▶ running ──▶ waiting_approval ──▶ running ──▶ completed
+                │                │               │
+                ├──▶ paused      └──(reject)──▶ cancelled
+                └──▶ failed (with retry policy)
+```
+
+- Each step writes an append-only `job_steps` record (tool called, redacted args, output summary, tokens used, latency).
+- On daemon restart, any `running` job is recovered cleanly (or marked interrupted with a resume prompt) and any `waiting_approval` job remains actionable.
+- The owner can inspect any job via CLI or chat (`/jobs`, `/status <id>`, `/logs <id>`, `/cancel <id>`).
+
+---
+
+## 4. Memory Subsystem (v0.1 Foundation → Second Brain)
+
+Stored locally in **SQLite** (WAL mode) with **FTS5** (keyword search) + **`sqlite-vec`** (vector embeddings), paired with **human-readable Markdown projections** in `~/.local/share/paw/memory/`:
+
+| Layer | v0.1 Implementation | Ultimate Evolution |
+| :--- | :--- | :--- |
+| **Working Memory** | In-memory active job context + recent chat thread window. | Adds real-time Hyprland active window, clipboard, and recent voice ring buffer. |
+| **Episodic Memory** | `events` and `job_runs` tables + daily compressed summaries. | Adds privacy-filtered desktop activity timeline. |
+| **Semantic Memory** | `memory_facts` table + editable Markdown files (`profile.md`, `interests.md`, `projects/*.md`, `people.md`). | Background nightly consolidation updates facts & weights relevance automatically. |
+| **Procedural Memory** | Reusable workflow definitions & prompt/skill files in `skills/` (version-controlled). | Agent drafts new skills/plugins from repeated tasks and submits PRs for review. |
+
+**Privacy rule:** Secrets (API keys, tokens, passwords) are scrubbed via a redaction filter *before* persistence in logs, memory, or chat transcripts.
+
+---
+
+## 5. Workspace & Repository Layout (Rust Cargo Workspace)
+
+Structured intentionally to be **AI-navigable** with small, focused crates and clean dependency direction so the autonomous agent can reliably work on this codebase later:
+
+```text
+paw/
+├── Cargo.toml                     # Rust workspace manifest
+├── config.example.toml            # Documented configuration template
+├── docs/                          # Vision, Immediate Goal, Spec, Roadmap
+├── CHECKLIST.md                   # Ordered build backlog
+├── crates/
+│   ├── paw-core/                  # Shared domain types: Event, Job, ToolSpec, RiskTier, TrustLevel
+│   ├── paw-policy/                # [PROTECTED] PolicyEngine, taint rules, approval tokens, redaction
+│   ├── paw-store/                 # SQLite migrations, jobs, events, approvals, memory (FTS5 + vec)
+│   ├── paw-llm/                   # ModelProvider trait, router profiles, OpenAI/Anthropic/local adapters
+│   ├── paw-plugins/               # PluginHost trait, native registry, MCP stdio/socket client
+│   ├── paw-runtime/               # EventBus, CronScheduler, FastRouter, JobRunner, Executor loop
+│   ├── paw-channels/              # UiSurface trait + initial Telegram/Matrix + CLI IPC adapters
+│   ├── paw-daemon/                # `pawd` binary entrypoint, config loader, systemd/healthcheck
+│   └── paw-cli/                   # `paw` CLI for local status, logs, jobs, approvals, testing
+├── plugins/                       # Built-in reference plugins (decoupled from core!)
+│   ├── briefing/                  # Scheduled RSS/news/feed fetcher + personalized digest
+│   ├── slack/                     # Slack Socket Mode listener + read/draft/post tools
+│   └── worktree-runner/           # Isolated git worktree manager, merge-to-staging, test runner
+├── skills/                        # Declarative workflow prompts & playbooks (Markdown/TOML)
+├── deploy/                        # systemd user/system unit templates & safe-rollout script
+└── tests/                         # End-to-end integration & security invariant tests
+```
+
+> **Dependency rule:** `plugins/*` may depend on `paw-core` only — never on `paw-runtime` or each other. Removing all three reference plugins must still compile `pawd` cleanly.
+
+---
+
+## 6. Reference Plugin Specs (v0.1 Proof Points)
+
+### Plugin 1: Personalized Briefing (`plugins/briefing`)
+- **Trigger:** Cron schedule (e.g., `0 8 * * *` and `0 20 * * *`) or on-demand chat command (`/brief`).
+- **Sources:** Config-driven list of RSS/Atom feeds, Hacker News/GitHub release feeds, or pluggable fetchers.
+- **Pipeline:**
+  1. Fetch items deterministically in Rust; deduplicate against `seen_items` in SQLite.
+  2. Read `interests.md` + recent project context from Memory.
+  3. Rank & summarize via `fast`/`balanced` model profile into a crisp, high-signal digest with links and "why this matters to you."
+  4. Send to primary `UiSurface`.
+- **Risk Tier:** `Tier0ReadOnly` + `Tier1IsolatedWrite` (mark seen). Fully autonomous.
+
+### Plugin 2: Slack Triage & Orchestrator (`plugins/slack`)
+- **Trigger:** Slack Socket Mode WebSocket stream (or polling fallback) emitting `ExternalUntrusted` events.
+- **Fast-Path Filter:** Ignore bots, muted channels, or non-relevant chatter unless user is mentioned, DM'd, or a watched keyword/project matches.
+- **Triage Flow:**
+  1. Classify urgency (`ignore` / `digest` / `urgent_notify` / `actionable_work`).
+  2. For `urgent_notify`: immediately send concise summary + deep link to owner's chat.
+  3. For `actionable_work` (e.g., bug report, staging deploy request, question about a repo):
+     - Autonomously run Tier 0/1 investigation (search codebase, inspect logs, draft a reply or test-merge in a worktree).
+     - Present findings + drafted Slack reply / proposed action with `[Approve]` / `[Reject]` buttons.
+- **Risk Tiers:** Read/search = `Tier0`; draft/investigate = `Tier1`; `slack.post_message` = `Tier2ExternalEffect` (approval required, enforced by taint rule).
+
+### Plugin 3: Isolated Worktree & Staging Runner (`plugins/worktree-runner`)
+- **Trigger:** Owner command over chat (e.g., *"merge feat/auth into staging and test"*) or approved follow-up from a triaged event.
+- **Execution Steps:**
+  1. Validate repository is in `allowed_repos` config.
+  2. `git fetch origin` (read-only).
+  3. Create an isolated worktree under `<state_dir>/worktrees/<job_id>/` checked out to a temporary branch from `origin/staging`. **Never touches the user's primary working directory.**
+  4. Attempt merge of target branch (`git merge --no-ff origin/<branch>`).
+     - If clean: proceed to tests.
+     - If conflicts exist: either report conflicts immediately or (if enabled) invoke `ExternalCliExecutor` in the isolated worktree to propose a conflict resolution.
+  5. Run the repo's configured verification commands (e.g., test suite, linter, build) with timeout & output capture.
+  6. Stream step updates to the job card in chat; post concise diff stats + test pass/fail summary.
+  7. Request **Tier 2 approval** to push the merged staging branch (and optionally notify Slack).
+  8. Clean up worktree after push or cancellation.
+
+---
+
+## 7. Self-Hosted Evolution Protocol (Agent Improving Its Own Repo)
+
+Once `v0.1` is running, this repository is added to `allowed_repos` as a managed project under **Self-Evolution Guardrails**:
+
+1. **Never mutate live runtime:** All changes happen in an isolated `git worktree` on branch `paw/<job-id>-<slug>`.
+2. **Protected kernel paths:** `crates/paw-policy/**`, `deploy/**`, and auth/approval modules are marked `protected` — the agent may draft proposals, but they are flagged `HIGH RISK` and never eligible for any relaxed auto-merge rules.
+3. **Mandatory verification gate:** Every self-authored branch must pass:
+   - `cargo fmt --check`
+   - `cargo clippy --all-targets -- -D warnings`
+   - `cargo test --workspace` (including policy-engine security invariant tests)
+4. **Human-gated merge & safe rollout:**
+   - Agent pushes the feature branch / opens a PR (after Tier 2 approval) with summary, test results, and risk audit.
+   - Rollout script (`deploy/rollout.sh`) builds the new binary alongside the current binary (`pawd.new`), runs `pawd.new --self-check`, atomically swaps the symlink, restarts `systemd`, and automatically reverts to `pawd.prev` if healthcheck fails within 15 seconds.
+
+---
+
+## 8. Built-In Extension Seams for the Ultimate Vision
+
+To ensure we never paint ourselves into a corner for Phases 3–5, `v0.1` establishes these exact seams upfront:
+
+| Ultimate Feature | Seam Established in `v0.1` | Why No Rewrite Is Needed |
+| :--- | :--- | :--- |
+| **24/7 Core + Desktop Split** | `Node` registry + `ToolSpec.required_node` over RPC. | Run `pawd` on a homelab/VPS 24/7; your Hyprland PC connects as `node:desktop` when awake. |
+| **Hyprland / AT-SPI2 / D-Bus** | `EventSource` + `Tool` traits. | Hyprland `socket2` is just another `EventSource`; window/focus/input actions are just `Tool`s hosted on `node:desktop`. |
+| **PipeWire Screen & Audio** | Separate data-plane stream channel (shared memory / Unix socket FD passing) kept out of JSON-RPC. | Control plane stays clean JSON/protobuf; high-bandwidth video/audio frames never serialize through the event bus. |
+| **Voice Loop (VAD/STT/TTS)** | `UiSurface` + Fast-Path Router. | Local VAD/STT emits `OwnerDirect` events; fast-path handles reflexes locally (<150ms); complex intents enter the Job Engine. |
+| **Webcam + AR Virtual Canvas** | `UiSurface` overlay capability + `node:desktop` plugin. | `wgpu` + `wlr-layer-shell` renders job cards, approvals, and spatial annotations by subscribing to the same Job & Event streams as Telegram. |
+| **Full Local LLM Transition** | `ModelProvider` capability profiles (`fast`, `reasoning`, `coding`, `embed`). | Swap API providers for local `llama.cpp` / `vLLM` endpoints per profile as local models/hardware improve. |
+
+---
+
+## 9. Deployment & Topology Options
+
+The same binary supports both topologies via config:
+
+1. **Single-machine (simplest start):** `pawd` runs as a `systemd --user` service on your Linux PC.
+2. **Split 24/7 (recommended once always-on matters):**
+   - `pawd` runs 24/7 on an always-on Linux machine (homelab / mini-PC / VPS) connected over Tailscale/WireGuard.
+   - `paw-node` runs on your Hyprland desktop and registers desktop-local tools/sensors whenever your PC is online.
+
+---
+
+## 10. Open Decisions to Lock Before Coding `v0.1`
+
+Before writing the first crate, lock these remaining three choices (defaults recommended):
+
+1. **Primary Remote Chat Surface:** Telegram Bot *(recommended for v0.1 — easiest inline approval buttons & message editing)* vs. Matrix vs. Discord vs. Slack DM.
+2. **Initial Model Providers:** Which frontier API(s) to wire first (e.g., Anthropic / OpenAI / Gemini) + optional local Ollama/`llama.cpp` endpoint for `fast` tasks.
+3. **24/7 Host Target:** Start on your main Linux PC first, or deploy straight to an always-on Linux box/homelab?
