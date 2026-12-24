@@ -14,9 +14,10 @@ The system follows a **Microkernel + Nodes + Plugins** design:
 
 ```text
                        ┌───────────────────────────────────────────┐
-                       │         USER INTERACTION SURFACES         │
-                       │  v0.1: Telegram / Matrix / CLI (`paw`)    │
-                       │  Future: Wayland HUD / Voice / AR Canvas  │
+                       │      MULTI-SURFACE INTERACTION HUB        │
+                       │  v0.1: Telegram (first) + CLI (`paw`)     │
+                       │  Extensible: Matrix / Discord / Slack DM  │
+                       │  Future: Android App / Wayland HUD / Voice│
                        └─────────────────────┬─────────────────────┘
                                              │ Channel / Surface API
 ┌────────────────────────────────────────────▼────────────────────────────────────────────┐
@@ -116,26 +117,31 @@ The policy engine evaluates:
 4. **Rate & Budget Limits:** Per-job token budget, max tool calls, max wall-clock time, and daily API spend cap.
 5. **Approval Tokens:** When `PolicyDecision::RequireApproval(ApprovalRequest)` is returned, the Job Engine pauses the job in `waiting_approval`, renders a concise preview/diff to the owner's `UiSurface`, and resumes only when a valid, single-use, time-bounded approval for that exact `(job_id, tool_name, args_hash)` arrives from the owner.
 
-### 2.4 `UiSurface` (Chat Channels & Future HUDs)
-Abstracts where the owner interacts with the agent:
+### 2.4 `UiSurface` & Multi-Surface Channel Hub
+Abstracts *every* place the owner interacts with `paw` behind one surface-agnostic contract. `pawd` runs a **Channel Hub** that can host **multiple active surfaces simultaneously** (fan-out notifications, route replies/approvals from whichever surface the owner taps first, and keep job state synchronized across all of them):
 
-- Receives owner commands and approval decisions (`approve <id>`, `reject <id>`, `steer <id> <text>`, `cancel <id>`).
-- Renders:
+- Receives normalized owner commands and approval decisions (`approve <id>`, `reject <id>`, `steer <id> <text>`, `cancel <id>`).
+- Renders structured, surface-agnostic payloads (each adapter translates to its native UI):
   - Plain notifications / briefings.
-  - Live-updating job progress cards (edited in place on Telegram/Matrix/Slack rather than spamming 20 messages).
+  - Live-updating job progress cards (edited in place on Telegram/Matrix/Slack, or pushed via WebSocket to a mobile/desktop client).
   - Interactive Approval Cards (summary + diff snippet + `[Approve]` / `[Reject]` / `[Edit]` controls).
-- **v0.1 surfaces:** Telegram Bot (or Matrix) + local CLI (`paw`).
-- **Ultimate vision surfaces:** Wayland `wlr-layer-shell` overlay HUD + Voice TTS/STT.
+- **v0.1 surfaces:** **Telegram Bot** (lowest friction, configurable from your phone in a minute via `@BotFather`) + local CLI (`paw`).
+- **Extensible chat adapters:** Matrix, Discord, Slack DM — each implements the same `UiSurface` trait with zero core changes.
+- **Future native clients:** Because `pawd` also exposes a clean authenticated Gateway API (HTTP + WebSocket/gRPC over Tailscale/WireGuard), a **dedicated Android companion app** (for push notifications, biometric/1-tap approvals, live job dashboards, and voice ergonomics) and a **Wayland `wlr-layer-shell` overlay HUD** plug in as first-class surfaces without touching the core engine.
 
 ### 2.5 `ModelProvider` & `AgentExecutor` (Swappable Brains)
-Decouples *how reasoning happens* from the daemon:
+Decouples *how reasoning and execution happen* from the daemon, supporting both **CLI-backed agent subscriptions** and **direct HTTP inference APIs** behind one profile-based router:
 
-1. **`ModelProvider`** (OpenAI-compatible / Anthropic / Gemini / local `llama.cpp` / `vLLM` / Ollama):
-   - Configured by **capability profile** (`fast`, `balanced`, `reasoning`, `coding`, `embed`), never hardcoded to one vendor model name.
+1. **Profile Router (`fast`, `balanced`, `reasoning`, `coding`, `embed`):**
+   - Workflows request a *capability profile*, never a hardcoded vendor.
+   - Supports ordered fallbacks (e.g., if one CLI/provider hits a subscription rate limit or quota wall, automatically fall back to the secondary backend).
+2. **CLI Agent Executors (`AgentExecutor` — primary `v0.1` backends):**
+   - **`agy` (Antigravity CLI) adapter:** Dispatches tasks/prompts via the local Antigravity CLI, capturing structured output, progress streams, and exit status.
+   - **`claude` (Claude Code CLI / Claude credits) adapter:** Dispatches tasks/prompts via Claude CLI (leveraging existing monthly Claude credits) inside isolated worktrees/working dirs.
+   - Both run under the same subprocess sandbox, timeout, log-streaming, and diff-inspection wrapper — `pawd`'s `PolicyEngine` still gates all external side effects (push, merge, external messages).
+3. **Direct HTTP `ModelProvider`s (API & Local LLMs):**
+   - OpenAI-compatible HTTP adapter (works for OpenAI, Gemini, OpenRouter, and **local `llama.cpp` / `vLLM` / Ollama** servers) plus native Anthropic/Gemini adapters as needed.
    - Moving to local models later is changing `profiles.fast = "local-qwen"` in `config.toml`.
-2. **`AgentExecutor`** (how a job runs):
-   - `BuiltinToolLoop`: lightweight Rust ReAct/tool-calling loop using `ModelProvider` + registered `Tool`s (best for briefings, Slack triage, quick orchestration).
-   - `ExternalCliExecutor`: spawns an external coding agent CLI (e.g., Claude Code, Codex, or custom runner) inside a restricted worktree/sandbox for complex multi-file coding tasks, streaming progress back to the Job Engine and returning only the resulting diff + test output for approval.
 
 ### 2.6 `PluginHost` (In-Process + Out-of-Process MCP)
 To make adding new integrations effortless:
@@ -297,25 +303,26 @@ To ensure we never paint ourselves into a corner for Phases 3–5, `v0.1` establ
 | **PipeWire Screen & Audio** | Separate data-plane stream channel (shared memory / Unix socket FD passing) kept out of JSON-RPC. | Control plane stays clean JSON/protobuf; high-bandwidth video/audio frames never serialize through the event bus. |
 | **Voice Loop (VAD/STT/TTS)** | `UiSurface` + Fast-Path Router. | Local VAD/STT emits `OwnerDirect` events; fast-path handles reflexes locally (<150ms); complex intents enter the Job Engine. |
 | **Webcam + AR Virtual Canvas** | `UiSurface` overlay capability + `node:desktop` plugin. | `wgpu` + `wlr-layer-shell` renders job cards, approvals, and spatial annotations by subscribing to the same Job & Event streams as Telegram. |
-| **Full Local LLM Transition** | `ModelProvider` capability profiles (`fast`, `reasoning`, `coding`, `embed`). | Swap API providers for local `llama.cpp` / `vLLM` endpoints per profile as local models/hardware improve. |
+| **Dedicated Android Companion App** | `UiSurface` contract + authenticated Gateway API (HTTP/WebSocket over Tailscale/WireGuard). | Mobile app gets live job streams, push alerts, voice input, and fluent approval UX using the exact same events as Telegram/CLI. |
+| **Full Local LLM Transition** | `ModelProvider` & `AgentExecutor` capability profiles (`fast`, `reasoning`, `coding`, `embed`). | Swap CLI/API backends for local `llama.cpp` / `vLLM` endpoints per profile as local models/hardware improve. |
 
 ---
 
-## 9. Deployment & Topology Options
+## 9. Deployment & Topology (Host-Agnostic)
 
-The same binary supports both topologies via config:
+`pawd` is packaged as a self-contained Linux binary + local SQLite database with zero hard dependency on where it runs. The exact same build and config deploy cleanly on:
 
-1. **Single-machine (simplest start):** `pawd` runs as a `systemd --user` service on your Linux PC.
-2. **Split 24/7 (recommended once always-on matters):**
-   - `pawd` runs 24/7 on an always-on Linux machine (homelab / mini-PC / VPS) connected over Tailscale/WireGuard.
-   - `paw-node` runs on your Hyprland desktop and registers desktop-local tools/sensors whenever your PC is online.
+1. **Main Linux PC** (`systemd --user` service) — simplest for initial development and testing.
+2. **Homelab or Dedicated 24/7 Linux Server** (`systemd` service over Tailscale/WireGuard) — true always-on availability even when your desktop sleeps.
+3. **Split Core + Desktop Node** — `pawd` runs 24/7 on your homelab/VPS while `paw-node` runs on your Hyprland PC and registers desktop-local tools/sensors whenever your PC is online.
 
 ---
 
-## 10. Open Decisions to Lock Before Coding `v0.1`
+## 10. Locked `v0.1` Decisions
 
-Before writing the first crate, lock these remaining three choices (defaults recommended):
-
-1. **Primary Remote Chat Surface:** Telegram Bot *(recommended for v0.1 — easiest inline approval buttons & message editing)* vs. Matrix vs. Discord vs. Slack DM.
-2. **Initial Model Providers:** Which frontier API(s) to wire first (e.g., Anthropic / OpenAI / Gemini) + optional local Ollama/`llama.cpp` endpoint for `fast` tasks.
-3. **24/7 Host Target:** Start on your main Linux PC first, or deploy straight to an always-on Linux box/homelab?
+| Decision | Choice | Extensibility Guarantee |
+| :--- | :--- | :--- |
+| **Project / Binary Names** | `paw` (CLI), `pawd` (daemon), `paw-node` (remote node) | Consistent across crates, systemd units, and state dirs. |
+| **Initial Remote Chat Surface** | **Telegram Bot** (fastest phone setup via `@BotFather`, native inline buttons & editable progress cards) + local `paw` CLI | Multi-surface **Channel Hub** allows adding Matrix, Discord, Slack DM, Wayland HUD, and a **dedicated Android app** over the same `UiSurface` / Gateway API without core changes. |
+| **Initial Brains / Executors** | **Antigravity CLI (`agy`)** + **Claude (`claude` CLI / monthly Claude credits)** | Unified profile router with fallback supports both CLI-backed executors and HTTP `ModelProvider`s (API or local `llama.cpp`/`vLLM`). |
+| **24/7 Host Target** | **Host-agnostic Linux** (develop locally; deploy identically to main PC, homelab, or dedicated 24/7 server) | Single binary + SQLite + `paw-node` split seam. |

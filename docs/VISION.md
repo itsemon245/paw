@@ -47,7 +47,7 @@ Memory that grows more useful over months rather than degrading into noisy vecto
 ### 5. 24/7 Autonomous Agency with Hard Guardrails
 An agent with full access to your PC and accounts must be **more trustworthy than a human intern, not less**:
 
-- **24/7 background operations:** Continuously monitors your work ecosystem, triages incoming signals, executes safe/isolated tasks in the background, and communicates with you remotely from any device.
+- **24/7 background operations:** Continuously monitors your work ecosystem, triages incoming signals, executes safe/isolated tasks in the background, and communicates with you remotely across multiple chat channels — and eventually a dedicated Android companion app for fluent mobile control, approvals, and voice input.
 - **Code-enforced policy kernel:** Safety boundaries live in the compiled daemon, never solely in LLM prompts. Every capability has an explicit risk tier, audit log, dry-run/diff preview, and approval gate for external or destructive side effects.
 - **Prompt-injection resilience:** Untrusted external content (Slack messages from others, web pages, PR comments, emails) is strictly separated from trusted user instructions and can never directly unlock high-risk tools.
 

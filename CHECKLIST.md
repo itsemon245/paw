@@ -7,10 +7,11 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 ## Phase 0: Decisions & Workspace Bootstrap
 
 - [x] Choose final project name and rename local directory / binary names (`paw`, `pawd`)
-- [ ] Create GitHub repository, push initial docs, and configure branch protection on `main`
-- [ ] Pick primary remote chat surface for `v0.1` (default recommendation: Telegram Bot)
-- [ ] Pick initial LLM provider(s) for `fast` / `balanced` / `coding` profiles
-- [ ] Decide initial 24/7 host (main Linux PC vs. always-on Linux box / homelab)
+- [x] Create GitHub repository and push initial docs (`https://github.com/itsemon245/paw`)
+- [ ] Configure branch protection on `main`
+- [x] Pick primary remote chat surface for `v0.1`: **Telegram Bot** (inside a multi-surface Channel Hub; future Matrix/Discord/Slack DM + dedicated Android app)
+- [x] Pick initial LLM / executor backends for `v0.1`: **Antigravity CLI (`agy`)** + **Claude (`claude` CLI / Claude credits)** behind a pluggable profile router
+- [x] Decide initial 24/7 host strategy: **Host-agnostic Linux** (develop locally; runs identically on main PC, homelab, or dedicated server)
 - [ ] Initialize Rust Cargo workspace (`Cargo.toml` + `crates/*` + `plugins/*` skeleton)
 - [ ] Add `config.example.toml` with strongly typed config loader (`serde` + `toml` + env secret resolution)
 - [ ] Set up structured logging (`tracing` + `tracing-subscriber`) and secret-redaction filter
@@ -35,20 +36,20 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
   - [ ] FTS5 virtual table for fast keyword recall over memory & past jobs
   - [ ] Crash-recovery query for interrupted `running` jobs on startup
 
-### 1.2 Runtime, Model Router & Remote Control
-- [ ] **`paw-llm`**: Implement `ModelProvider` trait + profile router (`fast`, `balanced`, `reasoning`, `coding`)
-  - [ ] Primary frontier API adapter (tool calling + streaming + usage accounting)
-  - [ ] OpenAI-compatible adapter (works immediately for local `llama.cpp` / `vLLM` / Ollama)
+### 1.2 Runtime, Brain Router & Multi-Surface Remote Control
+- [ ] **`paw-llm` & Executor Backends**: Implement unified `ModelProvider` + `AgentExecutor` profile router (`fast`, `balanced`, `reasoning`, `coding`) with rate-limit/quota fallback
+  - [ ] **Antigravity CLI (`agy`)** executor adapter (structured output, timeout, streamed logs)
+  - [ ] **Claude (`claude` CLI / Claude credits)** executor adapter (isolated cwd/worktree, timeout, streamed logs)
+  - [ ] OpenAI-compatible HTTP adapter (ready for direct APIs and local `llama.cpp` / `vLLM` / Ollama)
 - [ ] **`paw-runtime`**:
   - [ ] Typed async Event Bus (`tokio::sync::broadcast` / bounded channels + persistence + dedupe)
   - [ ] Cron scheduler emitting `SystemInternal` events
   - [ ] Deterministic Fast-Path Router (filter/drop/direct-execute before waking any LLM)
   - [ ] Durable Job Runner state machine (`queued → running → waiting_approval → completed/failed/cancelled`)
-  - [ ] Built-in ReAct / tool-calling `AgentExecutor` loop with policy interception
-  - [ ] `ExternalCliExecutor` wrapper (runs external CLI coding agents in isolated worktree with timeout & streamed logs)
-- [ ] **`paw-channels`**:
-  - [ ] Define `UiSurface` trait (notifications, editable live job progress cards, inline approval cards, inbound commands)
-  - [ ] Implement primary remote chat adapter (e.g., Telegram) restricted strictly to owner's verified user/chat ID
+  - [ ] Built-in ReAct / tool-calling loop + CLI executor orchestration with policy interception
+- [ ] **`paw-channels` (Multi-Surface Channel Hub)**:
+  - [ ] Define surface-agnostic `UiSurface` trait + `ChannelHub` supporting multiple simultaneous surfaces (fan-out + first-winner approval routing)
+  - [ ] Implement **Telegram Bot** adapter (phone-configurable via `@BotFather`, owner chat-ID allowlist, editable live progress cards, inline `[Approve]` / `[Reject]` buttons)
   - [ ] Support commands: freeform prompt, `/jobs`, `/status <id>`, `/logs <id>`, `/cancel <id>`, `/steer <id> <msg>`, `/brief`
 - [ ] **`paw-cli` (`paw`) & `paw-daemon` (`pawd`)**:
   - [ ] Local Unix socket control API between `paw` and `pawd`
@@ -92,6 +93,8 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 - [ ] Add human-editable Markdown memory projections (`profile.md`, `interests.md`, `projects/*.md`, `people.md`)
 - [ ] Implement nightly memory consolidation job ("sleep pass")
 - [ ] Add `paw-node` remote node protocol (authenticated RPC over Tailscale/WireGuard) for 24/7 Core + Desktop split
+- [ ] Expose authenticated `pawd` Gateway API (HTTP + WebSocket) and build **dedicated Android companion app** (push notifications, fluent approval UX, live job dashboard, mobile voice)
+- [ ] Add additional chat channel adapters (e.g., Matrix, Discord, Slack DM) plugged into `ChannelHub`
 - [ ] Connect 2+ additional personal workflow integrations via MCP plugins (e.g., GitHub/GitLab, Email, Calendar, Linear, Homelab monitor)
 
 ---

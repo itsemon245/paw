@@ -23,10 +23,10 @@ This roadmap sequences the project so every milestone delivers real daily utilit
 - `paw-policy` security kernel: risk-tier enforcement, `ExternalUntrusted` taint rules, protected path guards, secret redaction, single-use approval tokens, and unit tests for every security invariant.
 - `paw-store` SQLite persistence (WAL mode) for events, durable jobs, job steps, approvals, and basic memory.
 
-### Milestone 1.2 — Runtime, Model Router & Remote Control
-- `paw-llm` provider-agnostic router (`fast` / `balanced` / `reasoning` / `coding` profiles).
-- `paw-runtime` event bus, cron scheduler, deterministic fast-path router, durable job state machine, and built-in ReAct tool loop.
-- `paw-channels` primary remote chat adapter (live-updating job cards + inline `[Approve]` / `[Reject]` buttons + `/status`, `/jobs`, `/cancel`, `/steer`) plus `paw` local CLI.
+### Milestone 1.2 — Runtime, Brain Router & Multi-Surface Remote Control
+- `paw-llm` & executor router supporting **Antigravity CLI (`agy`)**, **Claude (`claude` CLI / Claude credits)**, and OpenAI-compatible HTTP endpoints behind `fast` / `balanced` / `reasoning` / `coding` profiles with quota fallback.
+- `paw-runtime` event bus, cron scheduler, deterministic fast-path router, durable job state machine, and unified executor loop.
+- `paw-channels` surface-agnostic **Channel Hub** (supports multiple simultaneous channels) starting with **Telegram Bot** (phone-friendly setup, live-updating job cards, inline `[Approve]` / `[Reject]` buttons, `/status`, `/jobs`, `/cancel`, `/steer`) plus `paw` local CLI.
 
 ### Milestone 1.3 — Plugin Runtime & Three Reference Plugins
 - `paw-plugins` native registry + out-of-process **MCP (stdio / Unix socket)** plugin host so new integrations can be added in any language without touching core.
@@ -47,8 +47,9 @@ This roadmap sequences the project so every milestone delivers real daily utilit
 
 - **Self-Hosting Milestone:** Register this repository as a managed workspace; enforce protected kernel paths (`paw-policy/`, `deploy/`); let the agent implement new plugins and fixes via worktree PRs + CI gates.
 - **Hybrid Memory Upgrade:** Add `sqlite-vec` embeddings + FTS5 hybrid search, human-editable Markdown projections (`profile.md`, `interests.md`, `projects/*.md`), and nightly background memory consolidation ("sleep pass").
-- **Workflow Expansion (via MCP / plugins):** Add additional personal integrations as needed (GitHub/GitLab PRs & CI, Email/Calendar, Linear/Jira, Homelab health checks, custom CLI tools).
-- **Split-Node Protocol (`paw-node`):** Add authenticated remote node registration (over Tailscale/WireGuard) so `pawd` can run 24/7 on an always-on host while dispatching desktop-local tools to your Linux PC when online.
+- **Workflow Expansion (via MCP / plugins):** Add additional personal integrations as needed (GitHub/GitLab PRs & CI, Email/Calendar, Linear/Jira, Homelab health checks, custom CLI tools) and additional chat channels (Matrix, Discord, Slack DM).
+- **Gateway API & Dedicated Android Companion App (v1):** Expose an authenticated HTTP + WebSocket Gateway API on `pawd` (over Tailscale/WireGuard) and build a dedicated Android client for richer ergonomics — push notifications, 1-tap/biometric approvals, live job dashboards, and mobile voice control.
+- **Split-Node Protocol (`paw-node`):** Add authenticated remote node registration (over Tailscale/WireGuard) so `pawd` can run 24/7 on an always-on host (homelab/VPS) while dispatching desktop-local tools to your Linux PC when online.
 
 **Exit criteria:** The agent routinely ships small reviewed PRs to its own repo and connects smoothly to additional integrations via config/MCP without core changes.
 
