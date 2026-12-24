@@ -1,0 +1,400 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::types::RiskTier;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("missing environment variable `{var}` referenced by `{field}`")]
+    MissingEnv { field: String, var: String },
+    #[error("invalid configuration in `{field}`: {reason}")]
+    Validation { field: String, reason: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PawConfig {
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub policy: PolicyConfig,
+    #[serde(default)]
+    pub channels: ChannelsConfig,
+    #[serde(default)]
+    pub brains: BrainsConfig,
+    #[serde(default)]
+    pub plugins: PluginsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    #[serde(default = "default_node_name")]
+    pub node_name: String,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: String,
+    #[serde(default = "default_socket_path")]
+    pub socket_path: String,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default)]
+    pub log_format: LogFormat,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            node_name: default_node_name(),
+            state_dir: default_state_dir(),
+            socket_path: default_socket_path(),
+            log_level: default_log_level(),
+            log_format: LogFormat::Pretty,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Pretty,
+    Json,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    #[serde(default = "default_daily_budget_usd")]
+    pub daily_budget_usd: f64,
+    #[serde(default = "default_max_job_steps")]
+    pub max_job_steps: u32,
+    #[serde(default = "default_protected_paths")]
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            daily_budget_usd: default_daily_budget_usd(),
+            max_job_steps: default_max_job_steps(),
+            protected_paths: default_protected_paths(),
+            allowed_repos: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChannelsConfig {
+    #[serde(default)]
+    pub telegram: Option<TelegramChannelConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramChannelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub owner_chat_id: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrainsConfig {
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub backends: BTreeMap<String, BrainBackendConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrainBackendConfig {
+    CliAgy {
+        command: String,
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
+    },
+    CliClaude {
+        command: String,
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
+    },
+    OpenaiCompat {
+        base_url: String,
+        model: String,
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginsConfig {
+    #[serde(default)]
+    pub enabled: Vec<String>,
+    #[serde(default)]
+    pub mcp: Vec<McpPluginConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpPluginConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_mcp_transport")]
+    pub transport: String,
+    #[serde(default = "default_mcp_max_risk_tier")]
+    pub max_risk_tier: RiskTier,
+    #[serde(default)]
+    pub tool_overrides: BTreeMap<String, RiskTier>,
+}
+
+impl PawConfig {
+    /// Load, interpolate `${ENV_VAR}` secrets, and validate a configuration file.
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse_and_resolve(&raw, |var| std::env::var(var).ok())
+    }
+
+    /// Parse TOML text and resolve secret env placeholders using a custom lookup function.
+    pub fn parse_and_resolve<F>(raw: &str, env_lookup: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg: Self = toml::from_str(raw)?;
+        cfg.resolve_secrets(&env_lookup)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn resolve_secrets<F>(&mut self, env_lookup: &F) -> Result<(), ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(tg) = &mut self.channels.telegram
+            && tg.enabled
+        {
+            tg.bot_token =
+                resolve_env_value(&tg.bot_token, "channels.telegram.bot_token", env_lookup)?;
+        }
+
+        for (name, backend) in &mut self.brains.backends {
+            if let BrainBackendConfig::OpenaiCompat {
+                api_key: Some(key), ..
+            } = backend
+            {
+                let field = format!("brains.backends.{name}.api_key");
+                *key = resolve_env_value(key, &field, env_lookup)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validate invariants across profiles, policy limits, and enabled channels.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.daemon.node_name.trim().is_empty() {
+            return Err(ConfigError::Validation {
+                field: "daemon.node_name".into(),
+                reason: "node_name cannot be empty".into(),
+            });
+        }
+        if self.policy.daily_budget_usd < 0.0 || !self.policy.daily_budget_usd.is_finite() {
+            return Err(ConfigError::Validation {
+                field: "policy.daily_budget_usd".into(),
+                reason: "must be a non-negative finite number".into(),
+            });
+        }
+        if self.policy.max_job_steps == 0 {
+            return Err(ConfigError::Validation {
+                field: "policy.max_job_steps".into(),
+                reason: "must be greater than zero".into(),
+            });
+        }
+
+        if let Some(tg) = &self.channels.telegram
+            && tg.enabled
+        {
+            if tg.bot_token.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "channels.telegram.bot_token".into(),
+                    reason: "must be set when Telegram channel is enabled".into(),
+                });
+            }
+            if tg.owner_chat_id == 0 {
+                return Err(ConfigError::Validation {
+                    field: "channels.telegram.owner_chat_id".into(),
+                    reason: "must be a non-zero verified owner chat ID when enabled".into(),
+                });
+            }
+        }
+
+        for (profile, chain) in &self.brains.profiles {
+            if chain.is_empty() {
+                return Err(ConfigError::Validation {
+                    field: format!("brains.profiles.{profile}"),
+                    reason: "profile fallback list cannot be empty".into(),
+                });
+            }
+            for backend_name in chain {
+                if !self.brains.backends.contains_key(backend_name) {
+                    return Err(ConfigError::Validation {
+                        field: format!("brains.profiles.{profile}"),
+                        reason: format!("references unknown backend `{backend_name}`"),
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Collect all active secret values so the logging/storage redactor scrubs them automatically.
+    pub fn collect_secrets(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        if let Some(tg) = &self.channels.telegram
+            && tg.enabled
+            && !tg.bot_token.is_empty()
+        {
+            secrets.push(tg.bot_token.clone());
+        }
+        for backend in self.brains.backends.values() {
+            if let BrainBackendConfig::OpenaiCompat {
+                api_key: Some(key), ..
+            } = backend
+                && !key.is_empty()
+            {
+                secrets.push(key.clone());
+            }
+        }
+        secrets
+    }
+}
+
+/// Resolve a `${VAR}` placeholder if present; literal strings pass through unchanged.
+pub fn resolve_env_value<F>(raw: &str, field: &str, env_lookup: &F) -> Result<String, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        let var = var.trim();
+        if var.is_empty() {
+            return Err(ConfigError::Validation {
+                field: field.to_owned(),
+                reason: "empty environment variable placeholder".into(),
+            });
+        }
+        return env_lookup(var)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| ConfigError::MissingEnv {
+                field: field.to_owned(),
+                var: var.to_owned(),
+            });
+    }
+    Ok(raw.to_owned())
+}
+
+fn default_node_name() -> String {
+    "core".into()
+}
+fn default_state_dir() -> String {
+    "~/.local/share/paw".into()
+}
+fn default_socket_path() -> String {
+    "~/.local/state/paw/pawd.sock".into()
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_daily_budget_usd() -> f64 {
+    10.0
+}
+fn default_max_job_steps() -> u32 {
+    40
+}
+fn default_protected_paths() -> Vec<String> {
+    vec!["crates/paw-policy".into(), "deploy".into(), "~/.ssh".into()]
+}
+fn default_timeout_secs() -> u64 {
+    300
+}
+fn default_mcp_transport() -> String {
+    "stdio".into()
+}
+fn default_mcp_max_risk_tier() -> RiskTier {
+    RiskTier::Tier2ExternalEffect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_telegram_does_not_require_env_var() {
+        let toml = r#"
+[channels.telegram]
+enabled = false
+bot_token = "${PAW_TELEGRAM_BOT_TOKEN}"
+owner_chat_id = 0
+"#;
+        let cfg = PawConfig::parse_and_resolve(toml, |_| None).expect("should parse");
+        assert_eq!(cfg.collect_secrets(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn enabled_telegram_resolves_env_secret_and_registers_it() {
+        let toml = r#"
+[channels.telegram]
+enabled = true
+bot_token = "${PAW_TELEGRAM_BOT_TOKEN}"
+owner_chat_id = 123456789
+"#;
+        let cfg = PawConfig::parse_and_resolve(toml, |k| {
+            (k == "PAW_TELEGRAM_BOT_TOKEN").then(|| "987654:ABC-secret-token-xyz".into())
+        })
+        .expect("should resolve");
+        assert_eq!(cfg.collect_secrets(), vec!["987654:ABC-secret-token-xyz"]);
+    }
+
+    #[test]
+    fn enabled_telegram_fails_when_env_var_missing() {
+        let toml = r#"
+[channels.telegram]
+enabled = true
+bot_token = "${PAW_TELEGRAM_BOT_TOKEN}"
+owner_chat_id = 123456789
+"#;
+        let err = PawConfig::parse_and_resolve(toml, |_| None).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::MissingEnv { ref var, .. } if var == "PAW_TELEGRAM_BOT_TOKEN")
+        );
+    }
+
+    #[test]
+    fn profile_referencing_unknown_backend_fails_validation() {
+        let toml = r#"
+[brains.profiles]
+fast = ["does_not_exist"]
+"#;
+        let err = PawConfig::parse_and_resolve(toml, |_| None).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation { .. }));
+    }
+}

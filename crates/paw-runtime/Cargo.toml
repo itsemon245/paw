@@ -1,0 +1,13 @@
+[package]
+name = "paw-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+paw-core.workspace = true
+paw-plugins.workspace = true
+paw-policy.workspace = true

@@ -12,10 +12,10 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 - [x] Pick primary remote chat surface for `v0.1`: **Telegram Bot** (inside a multi-surface Channel Hub; future Matrix/Discord/Slack DM + dedicated Android app)
 - [x] Pick initial LLM / executor backends for `v0.1`: **Antigravity CLI (`agy`)** + **Claude (`claude` CLI / Claude credits)** behind a pluggable profile router
 - [x] Decide initial 24/7 host strategy: **Host-agnostic Linux** (develop locally; runs identically on main PC, homelab, or dedicated server)
-- [ ] Initialize Rust Cargo workspace (`Cargo.toml` + `crates/*` + `plugins/*` skeleton)
-- [ ] Add `config.example.toml` with strongly typed config loader (`serde` + `toml` + env secret resolution)
-- [ ] Set up structured logging (`tracing` + `tracing-subscriber`) and secret-redaction filter
-- [ ] Add local verification script / Makefile (`cargo fmt --check`, `cargo clippy`, `cargo test`)
+- [x] Initialize Rust Cargo workspace (`Cargo.toml` + `crates/*` + `plugins/*` skeleton)
+- [x] Add `config.example.toml` with strongly typed config loader (`serde` + `toml` + env secret resolution)
+- [x] Set up structured logging (`tracing` + `tracing-subscriber`) and secret-redaction filter
+- [x] Add local verification script / Makefile (`cargo fmt --check`, `cargo clippy`, `cargo test`)
 
 ---
 

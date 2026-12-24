@@ -1,0 +1,66 @@
+# paw example configuration
+# Copy to ~/.config/paw/config.toml (or config.local.toml) and fill in secrets via environment variables.
+# Secret fields support `${ENV_VAR}` interpolation; disabled sections are skipped during secret resolution.
+
+[daemon]
+node_name = "core"
+state_dir = "~/.local/share/paw"
+socket_path = "~/.local/state/paw/pawd.sock"
+log_level = "info"
+log_format = "pretty" # "pretty" or "json"
+
+[policy]
+daily_budget_usd = 10.0
+max_job_steps = 40
+protected_paths = [
+    "crates/paw-policy",
+    "deploy",
+    "~/.ssh",
+]
+allowed_repos = [
+    # "~/Projects/paw",
+]
+
+# Multi-surface remote interaction hub
+[channels.telegram]
+enabled = false
+bot_token = "${PAW_TELEGRAM_BOT_TOKEN}"
+owner_chat_id = 0
+
+# Capability profiles map logical roles -> ordered fallback list of configured backends
+[brains.profiles]
+fast = ["agy", "claude"]
+balanced = ["agy", "claude"]
+reasoning = ["claude", "agy"]
+coding = ["claude", "agy"]
+
+[brains.backends.agy]
+kind = "cli_agy"
+command = "agy"
+timeout_secs = 300
+
+[brains.backends.claude]
+kind = "cli_claude"
+command = "claude"
+timeout_secs = 600
+
+# Example OpenAI-compatible HTTP backend (also works for local llama.cpp / vLLM / Ollama)
+# [brains.backends.local_fast]
+# kind = "openai_compat"
+# base_url = "http://127.0.0.1:8080/v1"
+# model = "qwen2.5-14b-instruct"
+# api_key = "${PAW_LOCAL_API_KEY}"
+# timeout_secs = 60
+
+[plugins]
+enabled = [] # e.g. ["briefing", "slack", "worktree-runner"]
+
+# Example out-of-process MCP plugin (any language: Rust, Go, Python, TypeScript)
+# [[plugins.mcp]]
+# name = "github"
+# command = "github-mcp-server"
+# args = []
+# transport = "stdio"
+# max_risk_tier = "tier2_external"
+# [plugins.mcp.tool_overrides]
+# "github.delete_branch" = "tier3_destructive"

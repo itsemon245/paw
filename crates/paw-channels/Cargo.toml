@@ -1,0 +1,11 @@
+[package]
+name = "paw-channels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
