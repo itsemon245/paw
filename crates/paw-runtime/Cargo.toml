@@ -8,7 +8,15 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
+chrono.workspace = true
 paw-core.workspace = true
+paw-llm.workspace = true
 paw-plugins.workspace = true
 paw-policy.workspace = true
 paw-store.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

@@ -1,0 +1,531 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use paw_core::{ApprovalGrant, ApprovalRequest, AuditRecord, Job, JobStatus, JobStep, ToolSpec};
+use paw_llm::{BrainError, BrainRequest, BrainRouter, ChatMessage, ProposedToolCall};
+use paw_policy::{AuthorizationContext, BudgetSnapshot, PolicyDecision, PolicyEngine};
+use paw_store::{Store, StoreError};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum JobRunnerError {
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("brain error: {0}")]
+    Brain(#[from] BrainError),
+    #[error("tool `{tool}` failed: {detail}")]
+    ToolFailed { tool: String, detail: String },
+    #[error("job `{0}` not found")]
+    JobNotFound(Uuid),
+}
+
+/// Executable tool handler registered with the runtime.
+#[async_trait]
+pub trait ToolHandler: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+    async fn execute(&self, args: Value) -> Result<String, String>;
+}
+
+/// Outcome of driving a durable job through the policy-gated tool loop.
+#[derive(Debug, Clone)]
+pub enum JobRunOutcome {
+    Completed {
+        job: Job,
+        final_text: String,
+    },
+    WaitingApproval {
+        job: Job,
+        request: ApprovalRequest,
+        pending_call: ProposedToolCall,
+    },
+    Denied {
+        job: Job,
+        reason: String,
+    },
+}
+
+/// Durable, policy-gated job executor coordinating `Store`, `PolicyEngine`, `BrainRouter`, and tools.
+pub struct JobRunner {
+    store: Arc<Mutex<Store>>,
+    policy: Arc<PolicyEngine>,
+    brain: Arc<BrainRouter>,
+    tools: BTreeMap<String, Arc<dyn ToolHandler>>,
+    max_loop_turns: usize,
+}
+
+impl JobRunner {
+    pub fn new(
+        store: Arc<Mutex<Store>>,
+        policy: Arc<PolicyEngine>,
+        brain: Arc<BrainRouter>,
+    ) -> Self {
+        Self {
+            store,
+            policy,
+            brain,
+            tools: BTreeMap::new(),
+            max_loop_turns: 8,
+        }
+    }
+
+    pub fn register_tool(&mut self, handler: Arc<dyn ToolHandler>) {
+        let name = handler.spec().name;
+        self.tools.insert(name, handler);
+    }
+
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.tools.values().map(|h| h.spec()).collect()
+    }
+
+    /// Execute a newly created or queued job until completion, approval pause, or denial.
+    pub async fn run_job(
+        &self,
+        job_id: Uuid,
+        profile: &str,
+        initial_prompt: &str,
+        now: DateTime<Utc>,
+    ) -> Result<JobRunOutcome, JobRunnerError> {
+        let mut job = {
+            let store = self.store.lock().await;
+            let loaded = store
+                .get_job(job_id)?
+                .ok_or(JobRunnerError::JobNotFound(job_id))?;
+            store.update_job_status(job_id, JobStatus::Running, now)?;
+            Job {
+                status: JobStatus::Running,
+                updated_at: now,
+                ..loaded
+            }
+        };
+
+        let mut messages = vec![ChatMessage::user(initial_prompt)];
+        let tool_specs = self.tool_specs();
+
+        for _ in 0..self.max_loop_turns {
+            let response = self
+                .brain
+                .complete(&BrainRequest {
+                    profile: profile.to_owned(),
+                    system_prompt: None,
+                    messages: messages.clone(),
+                    tools: tool_specs.clone(),
+                    working_dir: None,
+                    timeout_override: None,
+                })
+                .await?;
+
+            if response.tool_calls.is_empty() {
+                let store = self.store.lock().await;
+                store.update_job_status(job.id, JobStatus::Completed, now)?;
+                job.status = JobStatus::Completed;
+                info!(job_id = %job.id, backend = %response.backend_used, "job completed");
+                return Ok(JobRunOutcome::Completed {
+                    job,
+                    final_text: response.text,
+                });
+            }
+
+            for call in response.tool_calls {
+                match self
+                    .execute_policy_gated_call(&mut job, &call, None, response.cost_usd, now)
+                    .await?
+                {
+                    CallStepResult::Executed(output) => {
+                        messages.push(ChatMessage::tool_result(call.id, output));
+                    }
+                    CallStepResult::PausedForApproval(req) => {
+                        return Ok(JobRunOutcome::WaitingApproval {
+                            job,
+                            request: req,
+                            pending_call: call,
+                        });
+                    }
+                    CallStepResult::Denied(reason) => {
+                        return Ok(JobRunOutcome::Denied { job, reason });
+                    }
+                }
+            }
+        }
+
+        let store = self.store.lock().await;
+        store.update_job_status(job.id, JobStatus::Failed, now)?;
+        job.status = JobStatus::Failed;
+        Ok(JobRunOutcome::Denied {
+            job,
+            reason: "job exceeded maximum reasoning loop turns".into(),
+        })
+    }
+
+    /// Resume a `WaitingApproval` job after the owner approved `approval_id`, verifying the
+    /// grant via `PolicyEngine`, consuming it atomically, and executing the exact approved call.
+    pub async fn execute_approved_call(
+        &self,
+        job_id: Uuid,
+        approval_id: Uuid,
+        call: &ProposedToolCall,
+        now: DateTime<Utc>,
+    ) -> Result<JobRunOutcome, JobRunnerError> {
+        let (mut job, grant) = {
+            let store = self.store.lock().await;
+            let loaded_job = store
+                .get_job(job_id)?
+                .ok_or(JobRunnerError::JobNotFound(job_id))?;
+            let loaded_grant = store
+                .get_approval(approval_id)?
+                .ok_or(StoreError::ApprovalNotFound(approval_id))?;
+            (loaded_job, loaded_grant)
+        };
+
+        match self
+            .execute_policy_gated_call(&mut job, call, Some(&grant), 0.0, now)
+            .await?
+        {
+            CallStepResult::Executed(output) => {
+                let store = self.store.lock().await;
+                store.update_job_status(job.id, JobStatus::Completed, now)?;
+                job.status = JobStatus::Completed;
+                Ok(JobRunOutcome::Completed {
+                    job,
+                    final_text: output,
+                })
+            }
+            CallStepResult::PausedForApproval(req) => Ok(JobRunOutcome::WaitingApproval {
+                job,
+                request: req,
+                pending_call: call.clone(),
+            }),
+            CallStepResult::Denied(reason) => Ok(JobRunOutcome::Denied { job, reason }),
+        }
+    }
+
+    async fn execute_policy_gated_call(
+        &self,
+        job: &mut Job,
+        call: &ProposedToolCall,
+        grant: Option<&ApprovalGrant>,
+        cost_usd: f64,
+        now: DateTime<Utc>,
+    ) -> Result<CallStepResult, JobRunnerError> {
+        let Some(handler) = self.tools.get(&call.name) else {
+            return Err(JobRunnerError::ToolFailed {
+                tool: call.name.clone(),
+                detail: "tool not registered".into(),
+            });
+        };
+        let spec = handler.spec();
+
+        let daily_spend_usd = {
+            let store = self.store.lock().await;
+            store.spend_since(now - Duration::hours(24))?
+        };
+        let decision = self.policy.authorize(&AuthorizationContext {
+            job,
+            tool: &spec,
+            args: &call.arguments,
+            target_paths: &call.target_paths,
+            budget: BudgetSnapshot {
+                job_steps_taken: job.step_count,
+                daily_spend_usd,
+            },
+            approval: grant,
+            now,
+        });
+
+        match decision {
+            PolicyDecision::Allow => {
+                self.record_audit(Some(job.id), &spec, "allow", "authorized by policy", now)
+                    .await?;
+                let output = self
+                    .invoke_and_record_step(job, handler.as_ref(), call, cost_usd, now)
+                    .await?;
+                Ok(CallStepResult::Executed(output))
+            }
+            PolicyDecision::AllowWithApproval { approval_id } => {
+                {
+                    let mut store = self.store.lock().await;
+                    store.consume_approval(approval_id, now)?;
+                    store.update_job_status(job.id, JobStatus::Running, now)?;
+                }
+                job.status = JobStatus::Running;
+                self.record_audit(
+                    Some(job.id),
+                    &spec,
+                    "allow_with_approval",
+                    &format!("consumed owner approval {approval_id}"),
+                    now,
+                )
+                .await?;
+                let output = self
+                    .invoke_and_record_step(job, handler.as_ref(), call, cost_usd, now)
+                    .await?;
+                Ok(CallStepResult::Executed(output))
+            }
+            PolicyDecision::RequireApproval(req) => {
+                {
+                    let store = self.store.lock().await;
+                    store.create_approval(&req, now)?;
+                    store.update_job_status(job.id, JobStatus::WaitingApproval, now)?;
+                }
+                job.status = JobStatus::WaitingApproval;
+                self.record_audit(Some(job.id), &spec, "require_approval", &req.summary, now)
+                    .await?;
+                info!(job_id = %job.id, approval_id = %req.id, tool = %spec.name, "job paused awaiting owner approval");
+                Ok(CallStepResult::PausedForApproval(req))
+            }
+            PolicyDecision::Deny { code, reason } => {
+                {
+                    let store = self.store.lock().await;
+                    store.update_job_status(job.id, JobStatus::Failed, now)?;
+                }
+                job.status = JobStatus::Failed;
+                self.record_audit(
+                    Some(job.id),
+                    &spec,
+                    "deny",
+                    &format!("{code:?}: {reason}"),
+                    now,
+                )
+                .await?;
+                warn!(job_id = %job.id, tool = %spec.name, code = ?code, "policy denied tool execution");
+                Ok(CallStepResult::Denied(reason))
+            }
+        }
+    }
+
+    async fn invoke_and_record_step(
+        &self,
+        job: &mut Job,
+        handler: &dyn ToolHandler,
+        call: &ProposedToolCall,
+        cost_usd: f64,
+        now: DateTime<Utc>,
+    ) -> Result<String, JobRunnerError> {
+        let started = Instant::now();
+        let output = handler
+            .execute(call.arguments.clone())
+            .await
+            .map_err(|detail| JobRunnerError::ToolFailed {
+                tool: call.name.clone(),
+                detail,
+            })?;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let next_step = job.step_count.saturating_add(1);
+        let step = JobStep {
+            id: Uuid::new_v4(),
+            job_id: job.id,
+            step_index: next_step,
+            tool_name: call.name.clone(),
+            args_json: serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".into()),
+            output_summary: output.clone(),
+            cost_usd,
+            latency_ms,
+            created_at: now,
+        };
+        {
+            let mut store = self.store.lock().await;
+            store.append_job_step(&step)?;
+        }
+        job.step_count = next_step;
+        Ok(output)
+    }
+
+    async fn record_audit(
+        &self,
+        job_id: Option<Uuid>,
+        spec: &ToolSpec,
+        decision: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let store = self.store.lock().await;
+        store.record_audit(&AuditRecord {
+            id: Uuid::new_v4(),
+            job_id,
+            tool_name: spec.name.clone(),
+            risk_tier: spec.risk_tier,
+            decision: decision.to_owned(),
+            reason: reason.to_owned(),
+            created_at: now,
+        })
+    }
+}
+
+enum CallStepResult {
+    Executed(String),
+    PausedForApproval(ApprovalRequest),
+    Denied(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paw_core::{ApprovalDecision, Redactor, RiskTier, TrustLevel};
+    use paw_llm::{BrainBackend, BrainResponse, UsageStats};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SequenceBrain {
+        calls: AtomicUsize,
+        first_call: ProposedToolCall,
+    }
+
+    #[async_trait]
+    impl BrainBackend for SequenceBrain {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+
+        async fn complete(&self, _req: &BrainRequest) -> Result<BrainResponse, BrainError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(BrainResponse {
+                    backend_used: "stub".into(),
+                    text: String::new(),
+                    tool_calls: vec![self.first_call.clone()],
+                    usage: UsageStats::default(),
+                    cost_usd: 0.01,
+                    latency_ms: 5,
+                })
+            } else {
+                Ok(BrainResponse {
+                    backend_used: "stub".into(),
+                    text: "done".into(),
+                    tool_calls: Vec::new(),
+                    usage: UsageStats::default(),
+                    cost_usd: 0.0,
+                    latency_ms: 3,
+                })
+            }
+        }
+    }
+
+    struct CountingTool {
+        spec: ToolSpec,
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ToolHandler for CountingTool {
+        fn spec(&self) -> ToolSpec {
+            self.spec.clone()
+        }
+
+        async fn execute(&self, _args: Value) -> Result<String, String> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok("posted".into())
+        }
+    }
+
+    fn fixed_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-24T12:00:00Z")
+            .expect("dt")
+            .with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn tainted_tier2_tool_pauses_without_executing_then_runs_once_after_owner_approval() {
+        let store = Arc::new(Mutex::new(
+            Store::open_in_memory(Redactor::default()).expect("store"),
+        ));
+        let policy = Arc::new(PolicyEngine::default());
+        let executions = Arc::new(AtomicUsize::new(0));
+        let proposed = ProposedToolCall {
+            id: "c1".into(),
+            name: "slack.post_message".into(),
+            arguments: json!({"channel": "#eng", "text": "staging is green"}),
+            target_paths: Vec::new(),
+        };
+
+        let mut backends: BTreeMap<String, Arc<dyn BrainBackend>> = BTreeMap::new();
+        backends.insert(
+            "stub".into(),
+            Arc::new(SequenceBrain {
+                calls: AtomicUsize::new(0),
+                first_call: proposed.clone(),
+            }),
+        );
+        let mut profiles = BTreeMap::new();
+        profiles.insert("fast".into(), vec!["stub".into()]);
+        let brain = Arc::new(BrainRouter::from_parts(profiles, backends));
+
+        let mut runner = JobRunner::new(Arc::clone(&store), policy, brain);
+        runner.register_tool(Arc::new(CountingTool {
+            spec: ToolSpec {
+                name: "slack.post_message".into(),
+                description: "post to slack".into(),
+                input_schema: json!({}),
+                risk_tier: RiskTier::Tier2ExternalEffect,
+                supports_dry_run: false,
+                required_node: None,
+            },
+            executions: Arc::clone(&executions),
+        }));
+
+        let now = fixed_now();
+        let job = Job::new("slack reply", TrustLevel::ExternalUntrusted);
+        store.lock().await.create_job(&job).expect("create job");
+
+        let outcome = runner
+            .run_job(job.id, "fast", "reply to #eng", now)
+            .await
+            .expect("run job");
+
+        let (approval_id, pending_call) = match outcome {
+            JobRunOutcome::WaitingApproval {
+                job: paused_job,
+                request,
+                pending_call,
+            } => {
+                assert_eq!(paused_job.status, JobStatus::WaitingApproval);
+                (request.id, pending_call)
+            }
+            other => panic!("expected WaitingApproval, got {other:?}"),
+        };
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+
+        store
+            .lock()
+            .await
+            .decide_approval(
+                approval_id,
+                &ApprovalDecision::Approved,
+                TrustLevel::OwnerDirect,
+                false,
+                now + Duration::seconds(10),
+            )
+            .expect("owner approves");
+
+        let resumed = runner
+            .execute_approved_call(
+                job.id,
+                approval_id,
+                &pending_call,
+                now + Duration::seconds(15),
+            )
+            .await
+            .expect("resume");
+        assert!(matches!(resumed, JobRunOutcome::Completed { .. }));
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+
+        // Replaying the same consumed approval must fail and never execute the tool a second time.
+        let replay = runner
+            .execute_approved_call(
+                job.id,
+                approval_id,
+                &pending_call,
+                now + Duration::seconds(20),
+            )
+            .await
+            .expect("replay evaluated");
+        assert!(matches!(replay, JobRunOutcome::Denied { .. }));
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+    }
+}
