@@ -10,6 +10,7 @@ members = [
     "crates/paw-channels",
     "crates/paw-daemon",
     "crates/paw-cli",
+    "crates/paw-harness",
     "plugins/briefing",
     "plugins/slack",
     "plugins/worktree-runner",
@@ -47,3 +48,11 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

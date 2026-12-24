@@ -16,6 +16,7 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 - [x] Add `config.example.toml` with strongly typed config loader (`serde` + `toml` + env secret resolution)
 - [x] Set up structured logging (`tracing` + `tracing-subscriber`) and secret-redaction filter
 - [x] Add local verification script / Makefile (`cargo fmt --check`, `cargo clippy`, `cargo test`)
+- [x] Add agentic engineering guardrails & anti-drift harness (`AGENTS.md`, `.agents/rules/*`, tracked agent symlinks, `clippy.toml` shortcut bans, `paw-harness` architectural/suppression/drift checks, `.githooks/*`, `.gitleaks.toml`, `.github/workflows/ci.yml`)
 
 ---
 

@@ -1,0 +1,16 @@
+title = "paw Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignore Cargo.lock hashes and synthetic unit-test fixtures."
+paths = ['''^Cargo\.lock$''']
+
+[[allowlists]]
+description = "Synthetic dummy tokens inside redactor/config unit tests."
+condition = "AND"
+paths = ['''^crates/paw-core/src/(redact|config)\.rs$''']
+regexes = [
+  '''^(?:987654:ABC-secret-token-xyz|sk-ant-api03-1234567890abcdef|xoxb-111222333444-abcdef|eyJhbGciOiJIUzI1NiJ9\.payload)$''',
+]

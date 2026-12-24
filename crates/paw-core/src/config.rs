@@ -331,7 +331,14 @@ fn default_max_job_steps() -> u32 {
     40
 }
 fn default_protected_paths() -> Vec<String> {
-    vec!["crates/paw-policy".into(), "deploy".into(), "~/.ssh".into()]
+    vec![
+        "crates/paw-policy".into(),
+        "crates/paw-harness".into(),
+        "deploy".into(),
+        ".agents".into(),
+        ".githooks".into(),
+        "~/.ssh".into(),
+    ]
 }
 fn default_timeout_secs() -> u64 {
     300

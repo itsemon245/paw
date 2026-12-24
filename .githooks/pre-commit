@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -eu
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACMR)
+
+if [ -n "$staged_files" ]; then
+  bad_files=$(printf '%s\n' "$staged_files" | grep -E '(^|/)\.env(\..+)?$|\.(pem|key)$|(^|/)config\.local\.toml$|(^|/)secrets/|(^|/)poc_.*\.rs$' | grep -vE '(^|/)\.env\.example$' || true)
+  if [ -n "$bad_files" ]; then
+    echo "Refusing to commit forbidden secret, private key, local config, or PoC test file(s):" >&2
+    printf '%s\n' "$bad_files" | sed 's/^/  - /' >&2
+    exit 1
+  fi
+fi
+
+make fmt
+make rules

@@ -1,0 +1,6 @@
+# Allow test ergonomic helpers only inside `#[cfg(test)]` / integration tests.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = false
+allow-print-in-tests = false

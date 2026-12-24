@@ -11,10 +11,12 @@ Once the core runtime and guardrails are live, `paw` itself will be used to help
 
 | Document | Purpose |
 | :--- | :--- |
+| [AGENTS.md](AGENTS.md) | Routing map, locked decisions, workspace boundaries, and agent rules (`.agents/rules/`). |
 | [docs/VISION.md](docs/VISION.md) | The ultimate long-term ambition, design philosophy, and target capabilities. |
 | [docs/IMMEDIATE_GOAL.md](docs/IMMEDIATE_GOAL.md) | Scope, workflows, guardrails, and success criteria for the immediate `v0.1` 24/7 agent. |
 | [docs/SPEC.md](docs/SPEC.md) | Technical architecture and implementation spec — built for `v0.1` with clean extension seams for the ultimate vision. |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phased execution plan from `v0.1` daemon through self-hosting, desktop integration, AR, and local LLMs. |
+| [docs/security/README.md](docs/security/README.md) | Security advisory ledger and audit history. |
 | [CHECKLIST.md](CHECKLIST.md) | Actionable, ordered implementation checklist to track progress. |
 
 ## Core Design Principles

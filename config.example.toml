@@ -14,7 +14,10 @@ daily_budget_usd = 10.0
 max_job_steps = 40
 protected_paths = [
     "crates/paw-policy",
+    "crates/paw-harness",
     "deploy",
+    ".agents",
+    ".githooks",
     "~/.ssh",
 ]
 allowed_repos = [

@@ -388,6 +388,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "paw-harness"
+version = "0.1.0"
+dependencies = [
+ "paw-core",
+ "toml",
+]
+
+[[package]]
 name = "paw-llm"
 version = "0.1.0"
 dependencies = [
