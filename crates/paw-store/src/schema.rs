@@ -1,0 +1,148 @@
+use rusqlite::Connection;
+
+use crate::StoreError;
+
+pub const LATEST_SCHEMA_VERSION: i64 = 1;
+
+const MIGRATION_V1: &str = r"
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    dedupe_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    tainted_by_external INTEGER NOT NULL,
+    step_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS job_steps (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    step_index INTEGER NOT NULL,
+    tool_name TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    output_summary TEXT NOT NULL,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_steps_job ON job_steps(job_id, step_index ASC);
+CREATE INDEX IF NOT EXISTS idx_job_steps_created ON job_steps(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    tool_name TEXT NOT NULL,
+    args_hash TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    risk_tier TEXT NOT NULL,
+    status TEXT NOT NULL,
+    issued_by TEXT,
+    explicit_destructive_override INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    decided_at TEXT,
+    consumed_at TEXT,
+    rejection_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, expires_at ASC);
+
+CREATE TABLE IF NOT EXISTS memory_facts (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source_job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(scope, key)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_facts_fts USING fts5(
+    scope,
+    key,
+    content,
+    content='memory_facts',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER IF NOT EXISTS memory_facts_ai AFTER INSERT ON memory_facts BEGIN
+    INSERT INTO memory_facts_fts(rowid, scope, key, content)
+    VALUES (new.rowid, new.scope, new.key, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_facts_ad AFTER DELETE ON memory_facts BEGIN
+    INSERT INTO memory_facts_fts(memory_facts_fts, rowid, scope, key, content)
+    VALUES ('delete', old.rowid, old.scope, old.key, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_facts_au AFTER UPDATE ON memory_facts BEGIN
+    INSERT INTO memory_facts_fts(memory_facts_fts, rowid, scope, key, content)
+    VALUES ('delete', old.rowid, old.scope, old.key, old.content);
+    INSERT INTO memory_facts_fts(rowid, scope, key, content)
+    VALUES (new.rowid, new.scope, new.key, new.content);
+END;
+
+CREATE TABLE IF NOT EXISTS seen_items (
+    namespace TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    PRIMARY KEY (namespace, item_key)
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id TEXT PRIMARY KEY,
+    job_id TEXT,
+    tool_name TEXT NOT NULL,
+    risk_tier TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at DESC);
+";
+
+pub fn apply_migrations(conn: &mut Connection) -> Result<i64, StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );",
+    )?;
+
+    let current: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+
+    if current < 1 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_V1)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (1, datetime('now'))",
+            [],
+        )?;
+        tx.commit()?;
+    }
+
+    let final_version: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(final_version)
+}

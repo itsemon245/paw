@@ -23,19 +23,19 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 ## Phase 1 (`v0.1`): 24/7 Autonomous Core & Reference Plugins
 
 ### 1.1 Core Contracts, Policy Kernel & Persistence
-- [ ] **`paw-core`**: Define `Event`, `TrustLevel`, `Job`, `JobStatus`, `JobStep`, `ToolSpec`, `RiskTier`, `ApprovalRequest`, `ApprovalDecision`
-- [ ] **`paw-policy`**: Implement deterministic `PolicyEngine::authorize()`
-  - [ ] Risk-tier defaults (`Tier0` auto, `Tier1` auto+log, `Tier2` approval, `Tier3` deny/override)
-  - [ ] Taint rule: jobs touching `ExternalUntrusted` data can never auto-execute `Tier2`/`Tier3` tools
-  - [ ] Protected path guards (`crates/paw-policy/**`, `deploy/**`, `~/.ssh`, `.env*`, secret files)
-  - [ ] Single-use, time-bounded approval tokens bound to `(job_id, tool_name, args_hash)`
-  - [ ] Per-job & daily token/spend/step/wall-clock budget enforcement
-  - [ ] Secret redaction utility for logs, memory, and outbound chat messages
-  - [ ] Security invariant test suite proving prompt-injected / tainted jobs cannot bypass approval
-- [ ] **`paw-store`**: SQLite store (WAL mode + versioned migrations)
-  - [ ] Tables: `events`, `jobs`, `job_steps`, `approvals`, `memory_facts`, `seen_items`, `audit_log`
-  - [ ] FTS5 virtual table for fast keyword recall over memory & past jobs
-  - [ ] Crash-recovery query for interrupted `running` jobs on startup
+- [x] **`paw-core`**: Define `Event`, `TrustLevel`, `Job`, `JobStatus`, `JobStep`, `ToolSpec`, `RiskTier`, `ApprovalRequest`, `ApprovalDecision`
+- [x] **`paw-policy`**: Implement deterministic `PolicyEngine::authorize()`
+  - [x] Risk-tier defaults (`Tier0` auto, `Tier1` auto+log, `Tier2` approval, `Tier3` deny/override)
+  - [x] Taint rule: jobs touching `ExternalUntrusted` data can never auto-execute `Tier2`/`Tier3` tools
+  - [x] Protected path guards (`crates/paw-policy/**`, `deploy/**`, `~/.ssh`, `.env*`, secret files)
+  - [x] Single-use, time-bounded approval tokens bound to `(job_id, tool_name, args_hash)`
+  - [x] Per-job & daily token/spend/step/wall-clock budget enforcement
+  - [x] Secret redaction utility for logs, memory, and outbound chat messages
+  - [x] Security invariant test suite proving prompt-injected / tainted jobs cannot bypass approval
+- [x] **`paw-store`**: SQLite store (WAL mode + versioned migrations)
+  - [x] Tables: `events`, `jobs`, `job_steps`, `approvals`, `memory_facts`, `seen_items`, `audit_log`
+  - [x] FTS5 virtual table for fast keyword recall over memory & past jobs
+  - [x] Crash-recovery query for interrupted `running` jobs on startup
 
 ### 1.2 Runtime, Brain Router & Multi-Surface Remote Control
 - [ ] **`paw-llm` & Executor Backends**: Implement unified `ModelProvider` + `AgentExecutor` profile router (`fast`, `balanced`, `reasoning`, `coding`) with rate-limit/quota fallback

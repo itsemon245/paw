@@ -11,3 +11,4 @@ workspace = true
 paw-core.workspace = true
 paw-plugins.workspace = true
 paw-policy.workspace = true
+paw-store.workspace = true

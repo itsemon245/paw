@@ -1,24 +1,29 @@
 //! Event bus, cron scheduler, deterministic fast-path router, and durable job runner.
-//! Implemented in Milestone 1.2.
+//! Expanded in Milestone 1.2.
 
-use paw_core::PawConfig;
+use paw_core::{PawConfig, Redactor};
 use paw_plugins::PluginRegistry;
 use paw_policy::PolicyEngine;
+use paw_store::{Store, StoreError};
 
 /// Bootstrapped runtime handle assembled by `pawd`.
-#[derive(Debug)]
 pub struct Runtime {
     pub config: PawConfig,
     pub policy: PolicyEngine,
+    pub store: Store,
     pub plugins: PluginRegistry,
 }
 
 impl Runtime {
-    pub fn new(config: PawConfig) -> Self {
-        Self {
+    /// Initialize a runtime backed by an isolated in-memory store (for `--self-check` and tests).
+    pub fn new_in_memory(config: PawConfig, redactor: Redactor) -> Result<Self, StoreError> {
+        let policy = PolicyEngine::new(config.policy.clone());
+        let store = Store::open_in_memory(redactor)?;
+        Ok(Self {
             config,
-            policy: PolicyEngine::new(),
+            policy,
+            store,
             plugins: PluginRegistry::new(),
-        }
+        })
     }
 }

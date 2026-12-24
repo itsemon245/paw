@@ -36,11 +36,16 @@ fn main() -> Result<()> {
     };
 
     let redactor = Redactor::new(config.collect_secrets());
-    logging::init(&config.daemon.log_level, config.daemon.log_format, redactor)?;
+    logging::init(
+        &config.daemon.log_level,
+        config.daemon.log_format,
+        redactor.clone(),
+    )?;
 
-    let runtime = Runtime::new(config);
+    let runtime = Runtime::new_in_memory(config, redactor)?;
     info!(
         node = %runtime.config.daemon.node_name,
+        schema_version = runtime.store.schema_version(),
         profiles = runtime.config.brains.profiles.len(),
         backends = runtime.config.brains.backends.len(),
         mcp_plugins = runtime.config.plugins.mcp.len(),

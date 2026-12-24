@@ -14,6 +14,25 @@ pub enum TrustLevel {
     ExternalUntrusted,
 }
 
+impl TrustLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnerDirect => "owner_direct",
+            Self::SystemInternal => "system_internal",
+            Self::ExternalUntrusted => "external_untrusted",
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value {
+            "owner_direct" => Some(Self::OwnerDirect),
+            "system_internal" => Some(Self::SystemInternal),
+            "external_untrusted" => Some(Self::ExternalUntrusted),
+            _ => None,
+        }
+    }
+}
+
 /// Deterministic capability risk tier enforced by `paw-policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,8 +47,29 @@ pub enum RiskTier {
     Tier3Destructive,
 }
 
+impl RiskTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier0ReadOnly => "tier0_readonly",
+            Self::Tier1IsolatedWrite => "tier1_isolated",
+            Self::Tier2ExternalEffect => "tier2_external",
+            Self::Tier3Destructive => "tier3_destructive",
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value {
+            "tier0_readonly" => Some(Self::Tier0ReadOnly),
+            "tier1_isolated" => Some(Self::Tier1IsolatedWrite),
+            "tier2_external" => Some(Self::Tier2ExternalEffect),
+            "tier3_destructive" => Some(Self::Tier3Destructive),
+            _ => None,
+        }
+    }
+}
+
 /// Typed event envelope moving across the `pawd` event bus.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub id: Uuid,
     pub source: String,
@@ -72,14 +112,42 @@ pub enum JobStatus {
     Cancelled,
 }
 
+impl JobStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::WaitingApproval => "waiting_approval",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "waiting_approval" => Some(Self::WaitingApproval),
+            "paused" => Some(Self::Paused),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
 /// Durable unit of agent work tracked by `pawd`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub id: Uuid,
     pub title: String,
     pub status: JobStatus,
     pub trust: TrustLevel,
     pub tainted_by_external: bool,
+    pub step_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -93,10 +161,25 @@ impl Job {
             status: JobStatus::Queued,
             trust,
             tainted_by_external: trust == TrustLevel::ExternalUntrusted,
+            step_count: 0,
             created_at: now,
             updated_at: now,
         }
     }
+}
+
+/// Append-only audit record of a single executed step within a `Job`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobStep {
+    pub id: Uuid,
+    pub job_id: Uuid,
+    pub step_index: u32,
+    pub tool_name: String,
+    pub args_json: String,
+    pub output_summary: String,
+    pub cost_usd: f64,
+    pub latency_ms: u64,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Declarative metadata for any native, MCP, or remote-node tool.
@@ -110,8 +193,42 @@ pub struct ToolSpec {
     pub required_node: Option<String>,
 }
 
+/// Lifecycle state of an approval record in `paw-store`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Consumed,
+    Expired,
+}
+
+impl ApprovalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Consumed => "consumed",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "consumed" => Some(Self::Consumed),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+}
+
 /// Pending human-in-the-loop approval request bound to one exact tool invocation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub id: Uuid,
     pub job_id: Uuid,
@@ -122,12 +239,55 @@ pub struct ApprovalRequest {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Persisted, single-use owner approval grant validated by `paw-policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalGrant {
+    pub id: Uuid,
+    pub job_id: Uuid,
+    pub tool_name: String,
+    pub args_hash: String,
+    pub summary: String,
+    pub risk_tier: RiskTier,
+    pub status: ApprovalStatus,
+    pub issued_by: Option<TrustLevel>,
+    pub explicit_destructive_override: bool,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub rejection_reason: Option<String>,
+}
+
 /// Owner response to an `ApprovalRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Approved,
     Rejected { reason: Option<String> },
+}
+
+/// Persisted semantic memory entry indexed by FTS5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFact {
+    pub id: Uuid,
+    pub scope: String,
+    pub key: String,
+    pub content: String,
+    pub source_job_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Security and policy decision audit log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub id: Uuid,
+    pub job_id: Option<Uuid>,
+    pub tool_name: String,
+    pub risk_tier: RiskTier,
+    pub decision: String,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Metadata exposed by every decoupled plugin crate.

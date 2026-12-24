@@ -1,10 +1,857 @@
-//! Durable local SQLite persistence for events, jobs, approvals, and memory.
-//! Implemented in Milestone 1.1.
+//! Durable local SQLite persistence for events, jobs, steps, approvals, memory (FTS5),
+//! seen-item deduplication, and security audit logs.
 
+mod schema;
+
+use std::fs;
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use paw_core::{
+    ApprovalDecision, ApprovalGrant, ApprovalRequest, ApprovalStatus, AuditRecord, Event, Job,
+    JobStatus, JobStep, MemoryFact, Redactor, RiskTier, TrustLevel,
+};
+use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
+use uuid::Uuid;
+
+pub use schema::LATEST_SCHEMA_VERSION;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("store not yet initialized")]
-    Uninitialized,
+    #[error("failed to prepare store directory: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("invalid persisted value `{value}` for column `{column}`")]
+    CorruptData { column: &'static str, value: String },
+    #[error("approval `{0}` not found")]
+    ApprovalNotFound(Uuid),
+    #[error("approval `{0}` cannot transition from `{1:?}`")]
+    InvalidApprovalState(Uuid, ApprovalStatus),
+    #[error("approval `{0}` expired")]
+    ApprovalExpired(Uuid),
+}
+
+/// Durable SQLite store enforcing WAL mode, foreign keys, migrations, and secret redaction.
+pub struct Store {
+    conn: Connection,
+    redactor: Redactor,
+    schema_version: i64,
+}
+
+impl Store {
+    /// Open or create a file-backed SQLite database in WAL mode and apply migrations.
+    pub fn open(path: impl AsRef<Path>, redactor: Redactor) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn, redactor, true)
+    }
+
+    /// Open an isolated in-memory SQLite database (for tests and `--self-check`).
+    pub fn open_in_memory(redactor: Redactor) -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn, redactor, false)
+    }
+
+    fn init(
+        mut conn: Connection,
+        redactor: Redactor,
+        enable_wal: bool,
+    ) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000_i64)?;
+        if enable_wal {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        let schema_version = schema::apply_migrations(&mut conn)?;
+        Ok(Self {
+            conn,
+            redactor,
+            schema_version,
+        })
+    }
+
+    pub fn schema_version(&self) -> i64 {
+        self.schema_version
+    }
+
+    /// Persist a redacted event. Returns `Ok(false)` when `dedupe_key` was already recorded.
+    pub fn record_event(&self, event: &Event) -> Result<bool, StoreError> {
+        let raw_payload = serde_json::to_string(&event.payload).unwrap_or_else(|_| "{}".to_owned());
+        let scrubbed_payload = self.redactor.redact(&raw_payload);
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO events
+             (id, source, kind, trust, timestamp, payload_json, dedupe_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event.id.to_string(),
+                event.source,
+                event.kind,
+                event.trust.as_str(),
+                event.timestamp.to_rfc3339(),
+                scrubbed_payload,
+                event.dedupe_key,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn create_job(&self, job: &Job) -> Result<(), StoreError> {
+        let title = self.redactor.redact(&job.title);
+        self.conn.execute(
+            "INSERT INTO jobs
+             (id, title, status, trust, tainted_by_external, step_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                job.id.to_string(),
+                title,
+                job.status.as_str(),
+                job.trust.as_str(),
+                i64::from(job.tainted_by_external),
+                i64::from(job.step_count),
+                job.created_at.to_rfc3339(),
+                job.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_job(&self, id: Uuid) -> Result<Option<Job>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+                 FROM jobs WHERE id = ?1",
+                params![id.to_string()],
+                row_to_job,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn list_jobs(&self, limit: usize) -> Result<Vec<Job>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+             FROM jobs ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(100)], row_to_job)?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            jobs.push(row??);
+        }
+        Ok(jobs)
+    }
+
+    pub fn update_job_status(
+        &self,
+        id: Uuid,
+        status: JobStatus,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status.as_str(), now.to_rfc3339(), id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Permanently mark a job as tainted by untrusted external data.
+    pub fn mark_job_tainted(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE jobs SET tainted_by_external = 1, updated_at = ?1 WHERE id = ?2",
+            params![now.to_rfc3339(), id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Append a redacted step record and atomically increment `jobs.step_count`.
+    pub fn append_job_step(&mut self, step: &JobStep) -> Result<(), StoreError> {
+        let scrubbed_args = self.redactor.redact(&step.args_json);
+        let scrubbed_summary = self.redactor.redact(&step.output_summary);
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO job_steps
+             (id, job_id, step_index, tool_name, args_json, output_summary, cost_usd, latency_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                step.id.to_string(),
+                step.job_id.to_string(),
+                i64::from(step.step_index),
+                step.tool_name,
+                scrubbed_args,
+                scrubbed_summary,
+                step.cost_usd,
+                i64::try_from(step.latency_ms).unwrap_or(i64::MAX),
+                step.created_at.to_rfc3339(),
+            ],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET step_count = step_count + 1, updated_at = ?1 WHERE id = ?2",
+            params![step.created_at.to_rfc3339(), step.job_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_job_steps(&self, job_id: Uuid) -> Result<Vec<JobStep>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, job_id, step_index, tool_name, args_json, output_summary, cost_usd, latency_ms, created_at
+             FROM job_steps WHERE job_id = ?1 ORDER BY step_index ASC",
+        )?;
+        let rows = stmt.query_map(params![job_id.to_string()], row_to_job_step)?;
+        let mut steps = Vec::new();
+        for row in rows {
+            steps.push(row??);
+        }
+        Ok(steps)
+    }
+
+    /// Sum recorded USD spend across all job steps created at or after `since`.
+    pub fn spend_since(&self, since: DateTime<Utc>) -> Result<f64, StoreError> {
+        let total: f64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM job_steps WHERE created_at >= ?1",
+            params![since.to_rfc3339()],
+            |row| row.get(0),
+        )?;
+        Ok(total)
+    }
+
+    /// Recover any jobs left in `running` state after an unexpected daemon restart by
+    /// atomically transitioning them to `paused` and returning them for inspection/resume.
+    pub fn recover_interrupted_jobs(&mut self, now: DateTime<Utc>) -> Result<Vec<Job>, StoreError> {
+        let tx = self.conn.transaction()?;
+        let interrupted = {
+            let mut stmt = tx.prepare(
+                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+                 FROM jobs WHERE status = 'running' ORDER BY updated_at ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_job)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let mut job = row??;
+                job.status = JobStatus::Paused;
+                job.updated_at = now;
+                out.push(job);
+            }
+            out
+        };
+        tx.execute(
+            "UPDATE jobs SET status = 'paused', updated_at = ?1 WHERE status = 'running'",
+            params![now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(interrupted)
+    }
+
+    /// Persist a new pending approval request bound to `(job_id, tool_name, args_hash)`.
+    pub fn create_approval(
+        &self,
+        req: &ApprovalRequest,
+        created_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let scrubbed_summary = self.redactor.redact(&req.summary);
+        self.conn.execute(
+            "INSERT INTO approvals
+             (id, job_id, tool_name, args_hash, summary, risk_tier, status, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
+            params![
+                req.id.to_string(),
+                req.job_id.to_string(),
+                req.tool_name,
+                req.args_hash,
+                scrubbed_summary,
+                req.risk_tier.as_str(),
+                created_at.to_rfc3339(),
+                req.expires_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalGrant>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, job_id, tool_name, args_hash, summary, risk_tier, status, issued_by,
+                        explicit_destructive_override, created_at, expires_at, decided_at,
+                        consumed_at, rejection_reason
+                 FROM approvals WHERE id = ?1",
+                params![id.to_string()],
+                row_to_approval,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Record the owner's decision (`Approved` or `Rejected`) on a `pending`, non-expired approval.
+    pub fn decide_approval(
+        &mut self,
+        id: Uuid,
+        decision: &ApprovalDecision,
+        issued_by: TrustLevel,
+        explicit_destructive_override: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ApprovalGrant, StoreError> {
+        let tx = self.conn.transaction()?;
+        let existing = tx
+            .query_row(
+                "SELECT id, job_id, tool_name, args_hash, summary, risk_tier, status, issued_by,
+                        explicit_destructive_override, created_at, expires_at, decided_at,
+                        consumed_at, rejection_reason
+                 FROM approvals WHERE id = ?1",
+                params![id.to_string()],
+                row_to_approval,
+            )
+            .optional()?
+            .transpose()?
+            .ok_or(StoreError::ApprovalNotFound(id))?;
+
+        if existing.status != ApprovalStatus::Pending {
+            return Err(StoreError::InvalidApprovalState(id, existing.status));
+        }
+
+        if now > existing.expires_at {
+            tx.execute(
+                "UPDATE approvals SET status = 'expired', decided_at = ?1 WHERE id = ?2",
+                params![now.to_rfc3339(), id.to_string()],
+            )?;
+            tx.commit()?;
+            return Err(StoreError::ApprovalExpired(id));
+        }
+
+        match decision {
+            ApprovalDecision::Approved => {
+                tx.execute(
+                    "UPDATE approvals
+                     SET status = 'approved', issued_by = ?1, explicit_destructive_override = ?2,
+                         decided_at = ?3
+                     WHERE id = ?4",
+                    params![
+                        issued_by.as_str(),
+                        i64::from(explicit_destructive_override),
+                        now.to_rfc3339(),
+                        id.to_string(),
+                    ],
+                )?;
+            }
+            ApprovalDecision::Rejected { reason } => {
+                let scrubbed_reason = reason.as_deref().map(|r| self.redactor.redact(r));
+                tx.execute(
+                    "UPDATE approvals
+                     SET status = 'rejected', issued_by = ?1, decided_at = ?2, rejection_reason = ?3
+                     WHERE id = ?4",
+                    params![
+                        issued_by.as_str(),
+                        now.to_rfc3339(),
+                        scrubbed_reason,
+                        id.to_string(),
+                    ],
+                )?;
+            }
+        }
+
+        let updated = tx
+            .query_row(
+                "SELECT id, job_id, tool_name, args_hash, summary, risk_tier, status, issued_by,
+                        explicit_destructive_override, created_at, expires_at, decided_at,
+                        consumed_at, rejection_reason
+                 FROM approvals WHERE id = ?1",
+                params![id.to_string()],
+                row_to_approval,
+            )
+            .optional()?
+            .transpose()?
+            .ok_or(StoreError::ApprovalNotFound(id))?;
+
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically mark an `approved` grant as `consumed` (single-use enforcement).
+    pub fn consume_approval(&mut self, id: Uuid, now: DateTime<Utc>) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let existing = tx
+            .query_row(
+                "SELECT id, job_id, tool_name, args_hash, summary, risk_tier, status, issued_by,
+                        explicit_destructive_override, created_at, expires_at, decided_at,
+                        consumed_at, rejection_reason
+                 FROM approvals WHERE id = ?1",
+                params![id.to_string()],
+                row_to_approval,
+            )
+            .optional()?
+            .transpose()?
+            .ok_or(StoreError::ApprovalNotFound(id))?;
+
+        if existing.status != ApprovalStatus::Approved || existing.consumed_at.is_some() {
+            return Err(StoreError::InvalidApprovalState(id, existing.status));
+        }
+
+        if now > existing.expires_at {
+            tx.execute(
+                "UPDATE approvals SET status = 'expired' WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            tx.commit()?;
+            return Err(StoreError::ApprovalExpired(id));
+        }
+
+        tx.execute(
+            "UPDATE approvals SET status = 'consumed', consumed_at = ?1 WHERE id = ?2 AND status = 'approved'",
+            params![now.to_rfc3339(), id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert or update a redacted semantic memory fact indexed automatically by FTS5.
+    pub fn upsert_memory_fact(&self, fact: &MemoryFact) -> Result<(), StoreError> {
+        let scrubbed_content = self.redactor.redact(&fact.content);
+        self.conn.execute(
+            "INSERT INTO memory_facts
+             (id, scope, key, content, source_job_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(scope, key) DO UPDATE SET
+                 content = excluded.content,
+                 source_job_id = excluded.source_job_id,
+                 updated_at = excluded.updated_at",
+            params![
+                fact.id.to_string(),
+                fact.scope,
+                fact.key,
+                scrubbed_content,
+                fact.source_job_id.map(|id| id.to_string()),
+                fact.created_at.to_rfc3339(),
+                fact.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Full-text keyword recall over semantic memory using SQLite FTS5 BM25 ranking.
+    pub fn search_memory(&self, query: &str, limit: usize) -> Result<Vec<MemoryFact>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.scope, m.key, m.content, m.source_job_id, m.created_at, m.updated_at
+             FROM memory_facts_fts f
+             JOIN memory_facts m ON m.rowid = f.rowid
+             WHERE memory_facts_fts MATCH ?1
+             ORDER BY bm25(memory_facts_fts) ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![query, i64::try_from(limit).unwrap_or(20)],
+            row_to_memory_fact,
+        )?;
+        let mut facts = Vec::new();
+        for row in rows {
+            facts.push(row??);
+        }
+        Ok(facts)
+    }
+
+    /// Mark an item key as seen in `namespace`. Returns `true` only on the first sighting.
+    pub fn mark_seen(
+        &self,
+        namespace: &str,
+        item_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO seen_items (namespace, item_key, first_seen_at)
+             VALUES (?1, ?2, ?3)",
+            params![namespace, item_key, now.to_rfc3339()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn record_audit(&self, record: &AuditRecord) -> Result<(), StoreError> {
+        let scrubbed_reason = self.redactor.redact(&record.reason);
+        self.conn.execute(
+            "INSERT INTO audit_log
+             (id, job_id, tool_name, risk_tier, decision, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                record.id.to_string(),
+                record.job_id.map(|id| id.to_string()),
+                record.tool_name,
+                record.risk_tier.as_str(),
+                record.decision,
+                scrubbed_reason,
+                record.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn parse_uuid(column: &'static str, raw: &str) -> Result<Uuid, StoreError> {
+    Uuid::parse_str(raw).map_err(|_| StoreError::CorruptData {
+        column,
+        value: raw.to_owned(),
+    })
+}
+
+fn parse_dt(column: &'static str, raw: &str) -> Result<DateTime<Utc>, StoreError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| StoreError::CorruptData {
+            column,
+            value: raw.to_owned(),
+        })
+}
+
+fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Job, StoreError>> {
+    let id_str: String = row.get(0)?;
+    let title: String = row.get(1)?;
+    let status_str: String = row.get(2)?;
+    let trust_str: String = row.get(3)?;
+    let tainted_int: i64 = row.get(4)?;
+    let step_count_int: i64 = row.get(5)?;
+    let created_str: String = row.get(6)?;
+    let updated_str: String = row.get(7)?;
+
+    Ok((|| {
+        Ok(Job {
+            id: parse_uuid("jobs.id", &id_str)?,
+            title,
+            status: JobStatus::parse_str(&status_str).ok_or_else(|| StoreError::CorruptData {
+                column: "jobs.status",
+                value: status_str,
+            })?,
+            trust: TrustLevel::parse_str(&trust_str).ok_or_else(|| StoreError::CorruptData {
+                column: "jobs.trust",
+                value: trust_str,
+            })?,
+            tainted_by_external: tainted_int != 0,
+            step_count: u32::try_from(step_count_int).map_err(|_| StoreError::CorruptData {
+                column: "jobs.step_count",
+                value: step_count_int.to_string(),
+            })?,
+            created_at: parse_dt("jobs.created_at", &created_str)?,
+            updated_at: parse_dt("jobs.updated_at", &updated_str)?,
+        })
+    })())
+}
+
+fn row_to_job_step(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<JobStep, StoreError>> {
+    let id_str: String = row.get(0)?;
+    let job_id_str: String = row.get(1)?;
+    let step_index_int: i64 = row.get(2)?;
+    let tool_name: String = row.get(3)?;
+    let args_json: String = row.get(4)?;
+    let output_summary: String = row.get(5)?;
+    let cost_usd: f64 = row.get(6)?;
+    let latency_ms_int: i64 = row.get(7)?;
+    let created_str: String = row.get(8)?;
+
+    Ok((|| {
+        Ok(JobStep {
+            id: parse_uuid("job_steps.id", &id_str)?,
+            job_id: parse_uuid("job_steps.job_id", &job_id_str)?,
+            step_index: u32::try_from(step_index_int).map_err(|_| StoreError::CorruptData {
+                column: "job_steps.step_index",
+                value: step_index_int.to_string(),
+            })?,
+            tool_name,
+            args_json,
+            output_summary,
+            cost_usd,
+            latency_ms: u64::try_from(latency_ms_int).map_err(|_| StoreError::CorruptData {
+                column: "job_steps.latency_ms",
+                value: latency_ms_int.to_string(),
+            })?,
+            created_at: parse_dt("job_steps.created_at", &created_str)?,
+        })
+    })())
+}
+
+fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ApprovalGrant, StoreError>> {
+    let id_str: String = row.get(0)?;
+    let job_id_str: String = row.get(1)?;
+    let tool_name: String = row.get(2)?;
+    let args_hash: String = row.get(3)?;
+    let summary: String = row.get(4)?;
+    let risk_str: String = row.get(5)?;
+    let status_str: String = row.get(6)?;
+    let issued_by_opt: Option<String> = row.get(7)?;
+    let override_int: i64 = row.get(8)?;
+    let created_str: String = row.get(9)?;
+    let expires_str: String = row.get(10)?;
+    let decided_opt: Option<String> = row.get(11)?;
+    let consumed_opt: Option<String> = row.get(12)?;
+    let rejection_reason: Option<String> = row.get(13)?;
+
+    Ok((|| {
+        let issued_by = match issued_by_opt {
+            Some(s) => Some(
+                TrustLevel::parse_str(&s).ok_or_else(|| StoreError::CorruptData {
+                    column: "approvals.issued_by",
+                    value: s,
+                })?,
+            ),
+            None => None,
+        };
+        let decided_at = match decided_opt {
+            Some(s) => Some(parse_dt("approvals.decided_at", &s)?),
+            None => None,
+        };
+        let consumed_at = match consumed_opt {
+            Some(s) => Some(parse_dt("approvals.consumed_at", &s)?),
+            None => None,
+        };
+
+        Ok(ApprovalGrant {
+            id: parse_uuid("approvals.id", &id_str)?,
+            job_id: parse_uuid("approvals.job_id", &job_id_str)?,
+            tool_name,
+            args_hash,
+            summary,
+            risk_tier: RiskTier::parse_str(&risk_str).ok_or_else(|| StoreError::CorruptData {
+                column: "approvals.risk_tier",
+                value: risk_str,
+            })?,
+            status: ApprovalStatus::parse_str(&status_str).ok_or_else(|| {
+                StoreError::CorruptData {
+                    column: "approvals.status",
+                    value: status_str,
+                }
+            })?,
+            issued_by,
+            explicit_destructive_override: override_int != 0,
+            created_at: parse_dt("approvals.created_at", &created_str)?,
+            expires_at: parse_dt("approvals.expires_at", &expires_str)?,
+            decided_at,
+            consumed_at,
+            rejection_reason,
+        })
+    })())
+}
+
+fn row_to_memory_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MemoryFact, StoreError>> {
+    let id_str: String = row.get(0)?;
+    let scope: String = row.get(1)?;
+    let key: String = row.get(2)?;
+    let content: String = row.get(3)?;
+    let source_job_opt: Option<String> = row.get(4)?;
+    let created_str: String = row.get(5)?;
+    let updated_str: String = row.get(6)?;
+
+    Ok((|| {
+        let source_job_id = match source_job_opt {
+            Some(s) => Some(parse_uuid("memory_facts.source_job_id", &s)?),
+            None => None,
+        };
+        Ok(MemoryFact {
+            id: parse_uuid("memory_facts.id", &id_str)?,
+            scope,
+            key,
+            content,
+            source_job_id,
+            created_at: parse_dt("memory_facts.created_at", &created_str)?,
+            updated_at: parse_dt("memory_facts.updated_at", &updated_str)?,
+        })
+    })())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use serde_json::json;
+
+    fn fixed_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-24T12:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn migrations_apply_cleanly_and_reopen_idempotently() {
+        let dir = std::env::temp_dir().join(format!("paw-store-test-{}", Uuid::new_v4()));
+        let db_path = dir.join("paw.sqlite3");
+
+        {
+            let store = Store::open(&db_path, Redactor::default()).expect("open db");
+            assert_eq!(store.schema_version(), LATEST_SCHEMA_VERSION);
+        }
+        {
+            let store = Store::open(&db_path, Redactor::default()).expect("reopen db");
+            assert_eq!(store.schema_version(), LATEST_SCHEMA_VERSION);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_deduplication_ignores_duplicate_dedupe_key() {
+        let store = Store::open_in_memory(Redactor::default()).expect("in-memory store");
+        let mut ev1 = Event::new(
+            "slack",
+            "message",
+            TrustLevel::ExternalUntrusted,
+            json!({"text": "hi"}),
+        );
+        ev1.dedupe_key = Some("slack:C123:170000.1".into());
+        let mut ev2 = Event::new(
+            "slack",
+            "message",
+            TrustLevel::ExternalUntrusted,
+            json!({"text": "hi"}),
+        );
+        ev2.dedupe_key = Some("slack:C123:170000.1".into());
+
+        assert!(store.record_event(&ev1).expect("first insert"));
+        assert!(!store.record_event(&ev2).expect("duplicate ignored"));
+    }
+
+    #[test]
+    fn crash_recovery_pauses_running_jobs_and_leaves_others_untouched() {
+        let mut store = Store::open_in_memory(Redactor::default()).expect("in-memory store");
+        let now = fixed_now();
+
+        let mut running_job = Job::new("staging merge", TrustLevel::OwnerDirect);
+        running_job.status = JobStatus::Running;
+        store.create_job(&running_job).expect("create running");
+
+        let mut waiting_job = Job::new("awaiting tap", TrustLevel::ExternalUntrusted);
+        waiting_job.status = JobStatus::WaitingApproval;
+        store.create_job(&waiting_job).expect("create waiting");
+
+        let recovered = store.recover_interrupted_jobs(now).expect("recover");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, running_job.id);
+        assert_eq!(recovered[0].status, JobStatus::Paused);
+
+        let persisted_running = store.get_job(running_job.id).expect("get").expect("exists");
+        assert_eq!(persisted_running.status, JobStatus::Paused);
+
+        let persisted_waiting = store.get_job(waiting_job.id).expect("get").expect("exists");
+        assert_eq!(persisted_waiting.status, JobStatus::WaitingApproval);
+    }
+
+    #[test]
+    fn approval_lifecycle_enforces_single_use_and_expiry() {
+        let mut store = Store::open_in_memory(Redactor::default()).expect("in-memory store");
+        let now = fixed_now();
+        let job = Job::new("push staging", TrustLevel::OwnerDirect);
+        store.create_job(&job).expect("create job");
+
+        let req = ApprovalRequest {
+            id: Uuid::new_v4(),
+            job_id: job.id,
+            tool_name: "git.push".into(),
+            args_hash: "abc123".into(),
+            summary: "Push staging branch".into(),
+            risk_tier: RiskTier::Tier2ExternalEffect,
+            expires_at: now + Duration::minutes(10),
+        };
+        store.create_approval(&req, now).expect("create approval");
+
+        let grant = store
+            .decide_approval(
+                req.id,
+                &ApprovalDecision::Approved,
+                TrustLevel::OwnerDirect,
+                false,
+                now,
+            )
+            .expect("approve");
+        assert_eq!(grant.status, ApprovalStatus::Approved);
+
+        store
+            .consume_approval(req.id, now + Duration::minutes(1))
+            .expect("consume once");
+
+        let replay_err = store
+            .consume_approval(req.id, now + Duration::minutes(2))
+            .unwrap_err();
+        assert!(matches!(
+            replay_err,
+            StoreError::InvalidApprovalState(_, ApprovalStatus::Consumed)
+        ));
+    }
+
+    #[test]
+    fn fts5_memory_search_and_secret_redaction_work_together() {
+        let redactor = Redactor::new(["ultra-secret-token-999".to_owned()]);
+        let store = Store::open_in_memory(redactor).expect("in-memory store");
+        let now = fixed_now();
+
+        let fact = MemoryFact {
+            id: Uuid::new_v4(),
+            scope: "projects".into(),
+            key: "paw_architecture".into(),
+            content: "Rust microkernel with Hyprland Wayland overlay; token=ultra-secret-token-999"
+                .into(),
+            source_job_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_memory_fact(&fact).expect("upsert memory");
+
+        let hits = store.search_memory("Hyprland", 5).expect("fts5 search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "paw_architecture");
+        assert!(!hits[0].content.contains("ultra-secret-token-999"));
+        assert!(hits[0].content.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn job_steps_accumulate_step_count_spend_and_redact_outputs() {
+        let redactor = Redactor::new(["my-bot-secret-value".to_owned()]);
+        let mut store = Store::open_in_memory(redactor).expect("in-memory store");
+        let now = fixed_now();
+        let job = Job::new("test run", TrustLevel::OwnerDirect);
+        store.create_job(&job).expect("create job");
+
+        let step = JobStep {
+            id: Uuid::new_v4(),
+            job_id: job.id,
+            step_index: 1,
+            tool_name: "worktree.test".into(),
+            args_json: r#"{"token":"my-bot-secret-value"}"#.into(),
+            output_summary: "42 tests passed".into(),
+            cost_usd: 0.125,
+            latency_ms: 850,
+            created_at: now,
+        };
+        store.append_job_step(&step).expect("append step");
+
+        let updated_job = store.get_job(job.id).expect("get job").expect("exists");
+        assert_eq!(updated_job.step_count, 1);
+
+        let steps = store.list_job_steps(job.id).expect("list steps");
+        assert_eq!(steps.len(), 1);
+        assert!(!steps[0].args_json.contains("my-bot-secret-value"));
+        assert!(steps[0].args_json.contains("[REDACTED]"));
+
+        let spend = store.spend_since(now - Duration::hours(1)).expect("spend");
+        assert!((spend - 0.125).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn seen_items_deduplicates_idempotently() {
+        let store = Store::open_in_memory(Redactor::default()).expect("in-memory store");
+        let now = fixed_now();
+        assert!(
+            store
+                .mark_seen("rss", "https://example.com/1", now)
+                .expect("first")
+        );
+        assert!(
+            !store
+                .mark_seen("rss", "https://example.com/1", now)
+                .expect("second")
+        );
+        assert!(
+            store
+                .mark_seen("hn", "https://example.com/1", now)
+                .expect("different namespace")
+        );
+    }
 }
