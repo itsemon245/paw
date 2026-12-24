@@ -69,6 +69,12 @@ To ship fast and keep the core rock-solid, `v0.1` intentionally defers:
 
 ---
 
+## Current Progress Snapshot
+
+- **Done:** Phase 0 bootstrap + guardrails/CI, Milestone 1.1 (`paw-core`, `paw-policy`, `paw-store` SQLite WAL + FTS5 + crash recovery), and Milestone 1.2 (`paw-llm` `agy`/`claude`/HTTP router, `paw-runtime` event bus/cron/job runner, `paw-channels` `ChannelHub`/Telegram, and `paw` ↔ `pawd` Unix IPC).
+- **Up Next (Milestone 1.3):** `paw-plugins` native + out-of-process MCP plugin host, plus the three decoupled reference plugins (`briefing`, `slack`, `worktree-runner`), and end-to-end Telegram polling + job dispatch wiring in `pawd`.
+- **Remaining for `v0.1` (Milestone 1.4):** `deploy/pawd.service`, `deploy/rollout.sh` atomic swap + rollback, and a 7-day real-world soak test. See [CHECKLIST.md](../CHECKLIST.md) for exact item tracking.
+
 ## Definition of Done for v0.1
 
 `v0.1` is complete when all of the following work smoothly in daily real life for at least one full week:

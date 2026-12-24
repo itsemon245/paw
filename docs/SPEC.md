@@ -210,27 +210,35 @@ Structured intentionally to be **AI-navigable** with small, focused crates and c
 
 ```text
 paw/
-├── Cargo.toml                     # Rust workspace manifest
+├── Cargo.toml                     # Rust workspace manifest & strict anti-shortcut lints
+├── clippy.toml                    # Test-only unwrap/expect/panic allowances
+├── Makefile                       # `make verify` (fmt, clippy, rules, test, self-check)
 ├── config.example.toml            # Documented configuration template
-├── docs/                          # Vision, Immediate Goal, Spec, Roadmap
+├── AGENTS.md                      # Canonical agent routing map (CLAUDE.md / GEMINI.md symlink here)
+├── .agents/rules/                 # Modular engineering rules (.claude / .gemini symlink here)
+├── .githooks/                     # Pre-commit secret/rule guard & conventional commit-msg guard
+├── .gitleaks.toml                 # Secret scan rules
+├── .github/workflows/ci.yml       # Node 24 CI: `make verify` + verified gitleaks binary
+├── docs/                          # Vision, Immediate Goal, Spec, Roadmap, Security ledger
 ├── CHECKLIST.md                   # Ordered build backlog
 ├── crates/
-│   ├── paw-core/                  # Shared domain types: Event, Job, ToolSpec, RiskTier, TrustLevel
-│   ├── paw-policy/                # [PROTECTED] PolicyEngine, taint rules, approval tokens, redaction
-│   ├── paw-store/                 # SQLite migrations, jobs, events, approvals, memory (FTS5 + vec)
-│   ├── paw-llm/                   # ModelProvider trait, router profiles, OpenAI/Anthropic/local adapters
-│   ├── paw-plugins/               # PluginHost trait, native registry, MCP stdio/socket client
-│   ├── paw-runtime/               # EventBus, CronScheduler, FastRouter, JobRunner, Executor loop
-│   ├── paw-channels/              # UiSurface trait + initial Telegram/Matrix + CLI IPC adapters
-│   ├── paw-daemon/                # `pawd` binary entrypoint, config loader, systemd/healthcheck
-│   └── paw-cli/                   # `paw` CLI for local status, logs, jobs, approvals, testing
-├── plugins/                       # Built-in reference plugins (decoupled from core!)
+│   ├── paw-core/                  # [Done] Domain types, config loader, canonical hashing, IPC, redaction
+│   ├── paw-policy/                # [Done][PROTECTED] PolicyEngine, taint rules, path guards, approval tokens
+│   ├── paw-store/                 # [Done] SQLite WAL migrations, jobs, steps, approvals, FTS5 memory, recovery
+│   ├── paw-llm/                   # [Done] BrainRouter (`agy`, `claude`, OpenAI-compat HTTP) with fallback
+│   ├── paw-plugins/               # [Next: M1.3] PluginHost trait, native registry, MCP stdio/socket client
+│   ├── paw-runtime/               # [Done] EventBus, CronScheduler, FastPathRouter, policy-gated JobRunner
+│   ├── paw-channels/              # [Done] UiSurface trait, ChannelHub, command parser, Telegram Bot adapter
+│   ├── paw-daemon/                # [Done] `pawd` binary, redacted tracing, `0600` Unix IPC, `--self-check`
+│   ├── paw-cli/                   # [Done] `paw` CLI (`status`, `jobs`, `logs`, `approve`, `reject`, `cancel`, `run`)
+│   └── paw-harness/               # [Done][PROTECTED] Suppression lockdown, crate boundaries, anti-drift tests
+├── plugins/                       # Built-in reference plugins (decoupled from core; implemented in M1.3)
 │   ├── briefing/                  # Scheduled RSS/news/feed fetcher + personalized digest
 │   ├── slack/                     # Slack Socket Mode listener + read/draft/post tools
 │   └── worktree-runner/           # Isolated git worktree manager, merge-to-staging, test runner
-├── skills/                        # Declarative workflow prompts & playbooks (Markdown/TOML)
-├── deploy/                        # systemd user/system unit templates & safe-rollout script
-└── tests/                         # End-to-end integration & security invariant tests
+├── skills/                        # [Planned] Declarative workflow prompts & playbooks (Markdown/TOML)
+├── deploy/                        # [Planned: M1.4] systemd unit templates & safe-rollout script
+└── tests/                         # [Planned] End-to-end integration tests
 ```
 
 > **Dependency rule:** `plugins/*` may depend on `paw-core` only — never on `paw-runtime` or each other. Removing all three reference plugins must still compile `pawd` cleanly.
@@ -281,7 +289,7 @@ paw/
 Once `v0.1` is running, this repository is added to `allowed_repos` as a managed project under **Self-Evolution Guardrails**:
 
 1. **Never mutate live runtime:** All changes happen in an isolated `git worktree` on branch `paw/<job-id>-<slug>`.
-2. **Protected kernel paths:** `crates/paw-policy/**`, `deploy/**`, and auth/approval modules are marked `protected` — the agent may draft proposals, but they are flagged `HIGH RISK` and never eligible for any relaxed auto-merge rules.
+2. **Protected kernel paths:** `crates/paw-policy/**`, `crates/paw-harness/**`, `deploy/**`, `.agents/**`, `.githooks/**`, and auth/approval modules are marked `protected` — the agent may draft proposals, but they are flagged `HIGH RISK` and never eligible for any relaxed auto-merge rules.
 3. **Mandatory verification gate:** Every self-authored branch must pass:
    - `cargo fmt --check`
    - `cargo clippy --all-targets -- -D warnings`

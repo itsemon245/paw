@@ -38,24 +38,24 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
   - [x] Crash-recovery query for interrupted `running` jobs on startup
 
 ### 1.2 Runtime, Brain Router & Multi-Surface Remote Control
-- [ ] **`paw-llm` & Executor Backends**: Implement unified `ModelProvider` + `AgentExecutor` profile router (`fast`, `balanced`, `reasoning`, `coding`) with rate-limit/quota fallback
-  - [ ] **Antigravity CLI (`agy`)** executor adapter (structured output, timeout, streamed logs)
-  - [ ] **Claude (`claude` CLI / Claude credits)** executor adapter (isolated cwd/worktree, timeout, streamed logs)
-  - [ ] OpenAI-compatible HTTP adapter (ready for direct APIs and local `llama.cpp` / `vLLM` / Ollama)
-- [ ] **`paw-runtime`**:
-  - [ ] Typed async Event Bus (`tokio::sync::broadcast` / bounded channels + persistence + dedupe)
-  - [ ] Cron scheduler emitting `SystemInternal` events
-  - [ ] Deterministic Fast-Path Router (filter/drop/direct-execute before waking any LLM)
-  - [ ] Durable Job Runner state machine (`queued → running → waiting_approval → completed/failed/cancelled`)
-  - [ ] Built-in ReAct / tool-calling loop + CLI executor orchestration with policy interception
-- [ ] **`paw-channels` (Multi-Surface Channel Hub)**:
-  - [ ] Define surface-agnostic `UiSurface` trait + `ChannelHub` supporting multiple simultaneous surfaces (fan-out + first-winner approval routing)
-  - [ ] Implement **Telegram Bot** adapter (phone-configurable via `@BotFather`, owner chat-ID allowlist, editable live progress cards, inline `[Approve]` / `[Reject]` buttons)
-  - [ ] Support commands: freeform prompt, `/jobs`, `/status <id>`, `/logs <id>`, `/cancel <id>`, `/steer <id> <msg>`, `/brief`
-- [ ] **`paw-cli` (`paw`) & `paw-daemon` (`pawd`)**:
-  - [ ] Local Unix socket control API between `paw` and `pawd`
-  - [ ] `pawd --self-check` health verification mode
-  - [ ] `paw status`, `jobs`, `logs`, `approve`, `reject`, `run`
+- [x] **`paw-llm` & Executor Backends**: Implement unified `ModelProvider` + `AgentExecutor` profile router (`fast`, `balanced`, `reasoning`, `coding`) with rate-limit/quota fallback
+  - [x] **Antigravity CLI (`agy`)** executor adapter (structured output, timeout, streamed logs)
+  - [x] **Claude (`claude` CLI / Claude credits)** executor adapter (isolated cwd/worktree, timeout, streamed logs)
+  - [x] OpenAI-compatible HTTP adapter (ready for direct APIs and local `llama.cpp` / `vLLM` / Ollama)
+- [x] **`paw-runtime`**:
+  - [x] Typed async Event Bus (`tokio::sync::broadcast` / bounded channels + persistence + dedupe)
+  - [x] Cron scheduler emitting `SystemInternal` events
+  - [x] Deterministic Fast-Path Router (filter/drop/direct-execute before waking any LLM)
+  - [x] Durable Job Runner state machine (`queued → running → waiting_approval → completed/failed/cancelled`)
+  - [x] Built-in ReAct / tool-calling loop + CLI executor orchestration with policy interception
+- [x] **`paw-channels` (Multi-Surface Channel Hub)**:
+  - [x] Define surface-agnostic `UiSurface` trait + `ChannelHub` supporting multiple simultaneous surfaces (fan-out + first-winner approval routing)
+  - [x] Implement **Telegram Bot** adapter (phone-configurable via `@BotFather`, owner chat-ID allowlist, editable live progress cards, inline `[Approve]` / `[Reject]` buttons)
+  - [x] Support commands: freeform prompt, `/jobs`, `/status <id>`, `/logs <id>`, `/cancel <id>`, `/steer <id> <msg>`, `/brief`
+- [x] **`paw-cli` (`paw`) & `paw-daemon` (`pawd`)**:
+  - [x] Local Unix socket control API between `paw` and `pawd`
+  - [x] `pawd --self-check` health verification mode
+  - [x] `paw status`, `jobs`, `logs`, `approve`, `reject`, `run`
 
 ### 1.3 Plugin Runtime & Reference Plugins
 - [ ] **`paw-plugins`**:

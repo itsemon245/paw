@@ -4,37 +4,36 @@ This roadmap sequences the project so every milestone delivers real daily utilit
 
 ---
 
-## Phase 0 — Decisions & Workspace Bootstrap
-**Goal:** Lock core choices and lay down a clean, testable Rust Cargo workspace.
+## Phase 0 — Decisions & Workspace Bootstrap *(Done)*
+**Goal:** Lock core choices and lay down a clean, testable Rust Cargo workspace with anti-drift guardrails.
 
-- Finalize project name, GitHub remote, primary chat surface, initial LLM provider(s), and 24/7 host target.
-- Initialize Cargo workspace with the crate boundaries defined in [docs/SPEC.md](SPEC.md).
-- Set up CI/local verification script (`fmt`, `clippy`, `test`), config schema, and structured logging.
+- Finalized project name (`paw` / `pawd`), GitHub remote, primary chat surface (Telegram inside multi-surface `ChannelHub`), initial backends (`agy` + `claude` + OpenAI-compat HTTP), and host-agnostic Linux deployment.
+- Initialized Rust Cargo workspace (`edition = "2024"`), strict Clippy shortcut bans, `AGENTS.md` + `.agents/rules/`, `paw-harness` architectural/drift suite, `.githooks/`, `.gitleaks.toml`, and GitHub Actions CI.
 
-**Exit criteria:** `cargo test --workspace` passes and `pawd --self-check` starts cleanly with a no-op config.
+**Exit criteria:** Met (`make verify` passes cleanly with 0 warnings).
 
 ---
 
-## Phase 1 (`v0.1`) — 24/7 Autonomous Core & Reference Plugins *(Immediate Goal)*
+## Phase 1 (`v0.1`) — 24/7 Autonomous Core & Reference Plugins *(In Progress — M1.1 & M1.2 Done, M1.3 Next)*
 **Goal:** Ship a lightweight, always-on personal helper agent running 24/7 with remote control, hard guardrails, and a modular plugin architecture.
 
-### Milestone 1.1 — Kernel, Store & Policy Engine
-- `paw-core` domain contracts (`Event`, `Job`, `ToolSpec`, `RiskTier`, `TrustLevel`).
-- `paw-policy` security kernel: risk-tier enforcement, `ExternalUntrusted` taint rules, protected path guards, secret redaction, single-use approval tokens, and unit tests for every security invariant.
-- `paw-store` SQLite persistence (WAL mode) for events, durable jobs, job steps, approvals, and basic memory.
+### Milestone 1.1 — Kernel, Store & Policy Engine *(Done)*
+- `paw-core` domain contracts (`Event`, `Job`, `JobStep`, `ToolSpec`, `RiskTier`, `TrustLevel`, `ApprovalGrant`, canonical SHA-256 argument hashing, IPC types, `Redactor`).
+- `paw-policy` security kernel: risk-tier enforcement, `ExternalUntrusted` taint rules, normalized protected-path & secret-file guards, budget limits, bound single-use approval verification, and invariant tests.
+- `paw-store` bundled SQLite WAL persistence with versioned migrations, FTS5 memory search, atomic single-use approval consumption, secret redaction, and crash recovery.
 
-### Milestone 1.2 — Runtime, Brain Router & Multi-Surface Remote Control
-- `paw-llm` & executor router supporting **Antigravity CLI (`agy`)**, **Claude (`claude` CLI / Claude credits)**, and OpenAI-compatible HTTP endpoints behind `fast` / `balanced` / `reasoning` / `coding` profiles with quota fallback.
-- `paw-runtime` event bus, cron scheduler, deterministic fast-path router, durable job state machine, and unified executor loop.
-- `paw-channels` surface-agnostic **Channel Hub** (supports multiple simultaneous channels) starting with **Telegram Bot** (phone-friendly setup, live-updating job cards, inline `[Approve]` / `[Reject]` buttons, `/status`, `/jobs`, `/cancel`, `/steer`) plus `paw` local CLI.
+### Milestone 1.2 — Runtime, Brain Router & Multi-Surface Remote Control *(Done)*
+- `paw-llm` `BrainRouter` supporting **Antigravity CLI (`agy`)**, **Claude (`claude` CLI / Claude credits)**, and OpenAI-compatible HTTP endpoints behind `fast` / `balanced` / `reasoning` / `coding` profiles with rate-limit/quota fallback.
+- `paw-runtime` persisted/deduped `EventBus`, 5-field `CronScheduler`, deterministic `FastPathRouter`, and policy-gated `JobRunner` tool loop.
+- `paw-channels` surface-agnostic `ChannelHub` + **Telegram Bot** adapter (owner chat-ID allowlist, editable live job cards, inline `[Approve]` / `[Reject]` buttons, command parser) + `0600` Unix socket IPC (`paw` ↔ `pawd`).
 
-### Milestone 1.3 — Plugin Runtime & Three Reference Plugins
+### Milestone 1.3 — Plugin Runtime & Three Reference Plugins *(Next)*
 - `paw-plugins` native registry + out-of-process **MCP (stdio / Unix socket)** plugin host so new integrations can be added in any language without touching core.
 - Reference Plugin A: **Personalized Briefing** (cron + RSS/feeds + memory-based filtering).
 - Reference Plugin B: **Slack Triage & Background Orchestrator** (Socket Mode listener + fast filter + urgency triage + draft/investigate + approval-gated replies).
 - Reference Plugin C: **Isolated Worktree Runner** (`git worktree` isolation + merge-to-staging + test runner + diff report + approval-gated push + optional CLI coding-agent delegation).
 
-### Milestone 1.4 — 24/7 Operations & Hardening
+### Milestone 1.4 — 24/7 Operations & Hardening *(Planned)*
 - `systemd` service unit + watchdog + safe atomic rollout/rollback script (`deploy/rollout.sh`).
 - Daily spend/token caps, timeout handling, retry/backoff, and soak testing for 7 days of real daily use.
 

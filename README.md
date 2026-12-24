@@ -7,6 +7,23 @@ A local-first, Linux-native personal AI daemon (`pawd`) and CLI (`paw`) designed
 
 Once the core runtime and guardrails are live, `paw` itself will be used to help develop, test, and extend this repository through isolated worktrees and PR review.
 
+## Current Status
+
+| Phase / Milestone | Status | Summary |
+| :--- | :--- | :--- |
+| **Phase 0 — Bootstrap & Guardrails** | Done | Rust workspace (`edition = "2024"`), strict Clippy/shortcut bans, `AGENTS.md` + `.agents/rules/`, `paw-harness` drift checks, git hooks, and GitHub Actions CI. |
+| **Milestone 1.1 — Core, Policy & Store** | Done | Domain contracts, canonical SHA-256 arg hashing, protected `paw-policy` security kernel, bundled SQLite WAL store with FTS5 memory & crash recovery. |
+| **Milestone 1.2 — Brains, Runtime, Channels & IPC** | Done | `paw-llm` (`agy` + `claude` + OpenAI-compat router with fallback), `paw-runtime` (EventBus, Cron, FastPathRouter, policy-gated `JobRunner`), `paw-channels` (`ChannelHub` + Telegram Bot), and `0600` Unix socket IPC (`paw` ↔ `pawd`). |
+| **Milestone 1.3 — Plugins & Reference Connectors** | Next | Native + out-of-process MCP `PluginHost`, plus `briefing`, `slack`, and `worktree-runner` plugins. |
+| **Milestone 1.4 — 24/7 Ops & Soak Test** | Planned | `systemd` unit, atomic rollout/rollback script, and 7-day real-world soak. |
+
+### Quick Verify
+
+```bash
+make install-hooks
+make verify
+```
+
 ## Documentation Index
 
 | Document | Purpose |
