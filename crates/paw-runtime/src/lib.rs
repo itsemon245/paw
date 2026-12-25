@@ -1,6 +1,7 @@
 //! Event bus, cron scheduler, deterministic fast-path router, and durable job runner.
 
 pub mod bus;
+pub mod consolidation;
 pub mod cron;
 pub mod router;
 pub mod runner;
@@ -25,6 +26,10 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 pub use bus::EventBus;
+pub use consolidation::{
+    ConsolidationReport, MEMORY_CONSOLIDATE_EVENT, nightly_consolidation_cron_spec,
+    run_memory_consolidation,
+};
 pub use cron::{CronError, CronJobSpec, CronSchedule, CronScheduler};
 pub use paw_llm::ProposedToolCall;
 pub use router::{FastPathRouter, FastPathRule, FastRouteDecision};
@@ -142,7 +147,11 @@ impl Runtime {
         let brain = Arc::new(BrainRouter::from_config(&config.brains));
         let store = Arc::new(Mutex::new(store));
         let bus = EventBus::new(Arc::clone(&store), 256);
-        let cron = Arc::new(Mutex::new(CronScheduler::new()));
+        let mut scheduler = CronScheduler::new();
+        if let Ok(spec) = nightly_consolidation_cron_spec() {
+            scheduler.register(spec);
+        }
+        let cron = Arc::new(Mutex::new(scheduler));
         Self {
             config,
             policy,
