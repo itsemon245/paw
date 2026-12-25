@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use paw_channels::{ChannelHub, OwnerCommand, TelegramSurface};
+use paw_channels::{ChannelHub, DiscordSurface, MatrixSurface, OwnerCommand, TelegramSurface};
 use paw_core::{ApprovalDecision, Job, JobStatus, ProgressSink, Redactor, TrustLevel};
 use paw_plugins::{BuiltinHandles, SlackEventAction};
 use paw_runtime::{JobRunOutcome, ProposedToolCall, Runtime};
@@ -555,6 +555,129 @@ pub async fn run_telegram_poll_loop(telegram: Arc<TelegramSurface>, ctx: Arc<Dae
                     error = %err,
                     backoff_secs = wait.as_secs(),
                     "Telegram getUpdates polling error; backing off"
+                );
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
+/// Execute one Discord poll step, advancing `cursor` only on valid snowflake IDs.
+async fn poll_discord_once(
+    discord: &DiscordSurface,
+    ctx: &Arc<DaemonContext>,
+    cursor: &mut Option<String>,
+) -> Result<(), paw_channels::ChannelError> {
+    let messages = discord.poll_messages(cursor.as_deref()).await?;
+    for msg in messages {
+        if paw_channels::discord::is_valid_snowflake(&msg.id) {
+            *cursor = Some(msg.id.clone());
+        } else {
+            warn!("ignoring Discord message with malformed snowflake id");
+            continue;
+        }
+        if discord.was_sent_by_self(&msg.id).await {
+            continue;
+        }
+        let Some(cmd) = discord.extract_owner_command(&msg) else {
+            continue;
+        };
+        let reply = ctx.handle_owner_command(cmd).await;
+        ctx.hub.notify_all("paw", &reply).await;
+    }
+    Ok(())
+}
+
+/// Polling loop fetching verified owner commands from Discord without replaying startup history.
+pub async fn run_discord_poll_loop(discord: Arc<DiscordSurface>, ctx: Arc<DaemonContext>) {
+    let mut backoff = crate::systemd::Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
+    let mut cursor = loop {
+        match discord.seed_cursor().await {
+            Ok(seeded) => {
+                backoff.reset();
+                break seeded;
+            }
+            Err(err) => {
+                let wait = backoff.next_delay();
+                warn!(
+                    error = %err,
+                    backoff_secs = wait.as_secs(),
+                    "Discord cursor seed error; backing off"
+                );
+                tokio::time::sleep(wait).await;
+            }
+        }
+    };
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        match poll_discord_once(&discord, &ctx, &mut cursor).await {
+            Ok(()) => backoff.reset(),
+            Err(err) => {
+                let wait = backoff.next_delay();
+                warn!(
+                    error = %err,
+                    backoff_secs = wait.as_secs(),
+                    "Discord polling error; backing off"
+                );
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
+/// Execute one Matrix `/sync` step, advancing `since` and dispatching verified owner commands.
+async fn sync_matrix_once(
+    matrix: &MatrixSurface,
+    ctx: &Arc<DaemonContext>,
+    since: &mut String,
+    timeout_ms: u64,
+) -> Result<(), paw_channels::ChannelError> {
+    let batch = matrix.sync(since, timeout_ms).await?;
+    *since = batch.next_batch;
+    for event in batch.events {
+        if matrix.was_sent_by_self(&event.event_id).await {
+            continue;
+        }
+        let Some(cmd) = matrix.extract_owner_command(matrix.room_id(), &event) else {
+            continue;
+        };
+        let reply = ctx.handle_owner_command(cmd).await;
+        ctx.hub.notify_all("paw", &reply).await;
+    }
+    Ok(())
+}
+
+/// Long-polling Matrix `/sync` loop fetching verified owner commands without startup replay.
+pub async fn run_matrix_sync_loop(matrix: Arc<MatrixSurface>, ctx: Arc<DaemonContext>) {
+    let mut backoff = crate::systemd::Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
+    let mut since = loop {
+        match matrix.sync_initial_token().await {
+            Ok(token) => {
+                backoff.reset();
+                break token;
+            }
+            Err(err) => {
+                let wait = backoff.next_delay();
+                warn!(
+                    error = %err,
+                    backoff_secs = wait.as_secs(),
+                    "Matrix initial sync error; backing off"
+                );
+                tokio::time::sleep(wait).await;
+            }
+        }
+    };
+
+    loop {
+        match sync_matrix_once(&matrix, &ctx, &mut since, 25_000).await {
+            Ok(()) => backoff.reset(),
+            Err(err) => {
+                let wait = backoff.next_delay();
+                warn!(
+                    error = %err,
+                    backoff_secs = wait.as_secs(),
+                    "Matrix sync error; backing off"
                 );
                 tokio::time::sleep(wait).await;
             }
@@ -1168,5 +1291,101 @@ watched_channels = ["C_ENG"]
         assert_eq!(facts_after.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn spawn_stub_channel_http(
+        responses: Vec<String>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            for body in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn discord_and_matrix_poll_steps_seed_filter_and_dispatch_owner_commands() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut hub = ChannelHub::new();
+        hub.register(Arc::new(RecordingSurface {
+            events: Arc::clone(&recorded),
+        }));
+        let ctx = Arc::new(DaemonContext {
+            runtime: Arc::new(
+                Runtime::new_in_memory(PawConfig::default(), Redactor::default()).expect("rt"),
+            ),
+            hub: Arc::new(hub),
+            builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
+            redactor: Redactor::default(),
+        });
+
+        let (dc_base, dc_srv) = spawn_stub_channel_http(vec![
+            r#"[{"id":"100","channel_id":"999","author":{"id":"111","bot":false},"content":"/brief"}]"#.into(),
+            json!([
+                {"id": "102", "channel_id": "999", "author": {"id": "111", "bot": false}, "content": "/jobs"},
+                {"id": "bad-id", "channel_id": "999", "author": {"id": "111", "bot": false}, "content": "/brief"},
+                {"id": "101", "channel_id": "999", "author": {"id": "222", "bot": false}, "content": "/jobs"}
+            ])
+            .to_string(),
+        ])
+        .await;
+        let dc = DiscordSurface::new("tok", "111", "999", dc_base, Redactor::default());
+        let mut cursor = dc.seed_cursor().await.expect("seed");
+        assert_eq!(cursor.as_deref(), Some("100"));
+        assert!(recorded.lock().await.is_empty());
+        poll_discord_once(&dc, &ctx, &mut cursor)
+            .await
+            .expect("poll");
+        assert_eq!(cursor.as_deref(), Some("102"));
+        assert_eq!(recorded.lock().await.len(), 1);
+        assert!(recorded.lock().await[0].contains("No jobs recorded."));
+
+        let (mx_base, mx_srv) = spawn_stub_channel_http(vec![
+            r#"{"next_batch":"s1"}"#.into(),
+            json!({
+                "next_batch": "s2",
+                "rooms": { "join": { "!paw:ex": { "timeline": { "events": [
+                    {"event_id": "$e1", "type": "m.room.message", "sender": "@owner:ex", "content": {"msgtype": "m.notice", "body": "/jobs"}},
+                    {"event_id": "$e2", "type": "m.room.message", "sender": "@stranger:ex", "content": {"msgtype": "m.text", "body": "/jobs"}},
+                    {"event_id": "$e3", "type": "m.room.message", "sender": "@owner:ex", "content": {"msgtype": "m.text", "body": "/jobs"}}
+                ]}}}}
+            })
+            .to_string(),
+        ])
+        .await;
+        let mx = MatrixSurface::new(
+            mx_base,
+            "syt_tok",
+            "@owner:ex",
+            "!paw:ex",
+            Redactor::default(),
+        );
+        let mut since = mx.sync_initial_token().await.expect("init sync");
+        assert_eq!(since, "s1");
+        sync_matrix_once(&mx, &ctx, &mut since, 100)
+            .await
+            .expect("sync once");
+        assert_eq!(since, "s2");
+        assert_eq!(recorded.lock().await.len(), 2);
+        assert!(recorded.lock().await[1].contains("No jobs recorded."));
+
+        dc_srv.abort();
+        mx_srv.abort();
     }
 }

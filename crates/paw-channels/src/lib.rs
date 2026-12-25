@@ -1,7 +1,9 @@
 //! Surface-agnostic `UiSurface` contract, multi-surface `ChannelHub`, command parser,
-//! and Telegram Bot adapter.
+//! and Telegram, Discord, and Matrix channel adapters.
 
 pub mod commands;
+pub mod discord;
+pub mod matrix;
 pub mod telegram;
 
 use std::sync::Arc;
@@ -12,6 +14,8 @@ use thiserror::Error;
 use tracing::warn;
 
 pub use commands::{OwnerCommand, parse_callback_action, parse_owner_command};
+pub use discord::{DiscordAuthor, DiscordMessage, DiscordSurface};
+pub use matrix::{MatrixRoomEvent, MatrixSurface, MatrixSyncBatch};
 pub use telegram::{TelegramSurface, TelegramUpdate};
 
 #[derive(Debug, Error)]
@@ -95,6 +99,117 @@ impl ChannelHub {
             }
         }
     }
+}
+
+pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TRACKED_CARDS: usize = 512;
+
+#[derive(Default)]
+pub(crate) struct BoundedCardMap {
+    map: std::collections::HashMap<uuid::Uuid, String>,
+    order: std::collections::VecDeque<uuid::Uuid>,
+}
+
+impl BoundedCardMap {
+    pub(crate) fn get(&self, key: &uuid::Uuid) -> Option<String> {
+        self.map.get(key).cloned()
+    }
+
+    pub(crate) fn insert(&mut self, key: uuid::Uuid, value: String) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        if self.map.len() >= MAX_TRACKED_CARDS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+}
+
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+pub(crate) fn build_no_redirect_client(timeout: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub(crate) async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    redactor: &Redactor,
+) -> Result<(reqwest::StatusCode, String), ChannelError> {
+    let status = resp.status();
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ChannelError::Transport(format!(
+            "upstream response Content-Length ({len} bytes) exceeded {max_bytes}-byte cap"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ChannelError::Transport(redactor.redact(&e.to_string())))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ChannelError::Transport(format!(
+                "upstream response exceeded {max_bytes}-byte cap"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((status, String::from_utf8_lossy(&buf).into_owned()))
+}
+
+#[cfg(test)]
+pub(crate) async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut data = Vec::new();
+    let mut chunk = [0_u8; 2048];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            return String::from_utf8_lossy(&data).into_owned();
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers_str = String::from_utf8_lossy(&data[..header_end]);
+    let content_len: usize = headers_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while data.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8_lossy(&data).into_owned()
 }
 
 #[cfg(test)]
