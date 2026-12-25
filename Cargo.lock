@@ -857,8 +857,11 @@ dependencies = [
  "paw-channels",
  "paw-core",
  "paw-llm",
+ "paw-node",
  "paw-plugins",
  "paw-runtime",
+ "ring",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -886,6 +889,24 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "paw-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "clap",
+ "paw-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

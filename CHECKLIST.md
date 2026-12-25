@@ -93,8 +93,8 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 - [x] Add vector indexing + hybrid FTS5/vector memory retrieval (SQLite `memory_embeddings` + RRF fusion + local/HTTP embeddings)
 - [x] Add human-editable Markdown memory projections (`profile.md`, `interests.md`, `projects/*.md`, `people.md`)
 - [x] Implement nightly memory consolidation job ("sleep pass")
-- [ ] Add `paw-node` remote node protocol (authenticated RPC over Tailscale/WireGuard) for 24/7 Core + Desktop split
-- [ ] Expose authenticated `pawd` Gateway API (HTTP + WebSocket) and build **dedicated Android companion app** (push notifications, fluent approval UX, live job dashboard, mobile voice)
+- [x] Add `paw-node` remote node protocol (authenticated RPC over Tailscale/WireGuard) for 24/7 Core + Desktop split
+- [ ] Expose authenticated `pawd` Gateway API (HTTP + WebSocket — **done**) and build **dedicated Android companion app** (pending local Android SDK/device)
 - [ ] Add additional chat channel adapters (e.g., Matrix, Discord, Slack DM) plugged into `ChannelHub`
 - [ ] Connect 2+ additional personal workflow integrations via MCP plugins (e.g., GitHub/GitLab, Email, Calendar, Linear, Homelab monitor)
 

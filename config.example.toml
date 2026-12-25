@@ -102,3 +102,15 @@ enabled = [] # e.g. ["briefing", "slack", "worktree-runner"]
 # command = "make"
 # args = ["verify"]
 # timeout_secs = 300
+
+# Authenticated HTTP + WebSocket Gateway API (Android companion app / Wayland HUD over Tailscale/WireGuard)
+[gateway]
+enabled = false
+bind_addr = "127.0.0.1:8787"
+auth_token = "${PAW_GATEWAY_TOKEN}"
+
+# Authenticated remote capability node RPC listener (`paw-node` for 24/7 Core + Desktop split)
+[nodes]
+enabled = false
+bind_addr = "127.0.0.1:8788"
+shared_token = "${PAW_NODE_TOKEN}"
