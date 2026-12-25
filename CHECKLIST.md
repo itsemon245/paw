@@ -95,8 +95,8 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 - [x] Implement nightly memory consolidation job ("sleep pass")
 - [x] Add `paw-node` remote node protocol (authenticated RPC over Tailscale/WireGuard) for 24/7 Core + Desktop split
 - [ ] Expose authenticated `pawd` Gateway API (HTTP + WebSocket — **done**) and build **dedicated Android companion app** (pending local Android SDK/device)
-- [ ] Add additional chat channel adapters (e.g., Matrix, Discord, Slack DM) plugged into `ChannelHub`
-- [ ] Connect 2+ additional personal workflow integrations via MCP plugins (e.g., GitHub/GitLab, Email, Calendar, Linear, Homelab monitor)
+- [x] Add additional chat channel adapters (`DiscordSurface` + `MatrixSurface`) plugged into `ChannelHub`
+- [x] Connect 2+ additional personal workflow integrations via MCP plugins (`mcp-servers/homelab-health` + `mcp-servers/github-monitor`)
 
 ---
 

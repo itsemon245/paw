@@ -11,15 +11,15 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::Utc;
 use clap::Parser;
-use paw_channels::{ChannelHub, TelegramSurface};
+use paw_channels::{ChannelHub, DiscordSurface, MatrixSurface, TelegramSurface};
 use paw_core::{PawConfig, Redactor, expand_tilde};
 use paw_runtime::Runtime;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 use crate::dispatch::{
-    ChannelHubProgressSink, DaemonContext, run_cron_loop, run_event_loop, run_slack_listener_loop,
-    run_telegram_poll_loop,
+    ChannelHubProgressSink, DaemonContext, run_cron_loop, run_discord_poll_loop, run_event_loop,
+    run_matrix_sync_loop, run_slack_listener_loop, run_telegram_poll_loop,
 };
 use crate::gateway::{GatewaySurface, run_gateway_loop};
 use crate::nodes::{NodeRegistry, run_nodes_loop};
@@ -137,16 +137,17 @@ impl ShutdownSignal {
     }
 }
 
-fn build_channel_hub(
-    config: &PawConfig,
-    redactor: &Redactor,
-) -> (
-    Arc<ChannelHub>,
-    Option<Arc<TelegramSurface>>,
-    Option<Arc<GatewaySurface>>,
-) {
+struct ChannelSurfaces {
+    hub: Arc<ChannelHub>,
+    telegram: Option<Arc<TelegramSurface>>,
+    discord: Option<Arc<DiscordSurface>>,
+    matrix: Option<Arc<MatrixSurface>>,
+    gateway: Option<Arc<GatewaySurface>>,
+}
+
+fn build_channel_hub(config: &PawConfig, redactor: &Redactor) -> ChannelSurfaces {
     let mut hub = ChannelHub::with_redactor(redactor.clone());
-    let telegram_surface = if let Some(tg_cfg) = &config.channels.telegram
+    let telegram = if let Some(tg_cfg) = &config.channels.telegram
         && tg_cfg.enabled
     {
         let tg = Arc::new(TelegramSurface::new(
@@ -159,20 +160,55 @@ fn build_channel_hub(
     } else {
         None
     };
-    let gateway_surface = if config.gateway.enabled {
+    let discord = if let Some(dc_cfg) = &config.channels.discord
+        && dc_cfg.enabled
+    {
+        let dc = Arc::new(DiscordSurface::new(
+            &dc_cfg.bot_token,
+            &dc_cfg.owner_user_id,
+            &dc_cfg.channel_id,
+            &dc_cfg.api_base,
+            redactor.clone(),
+        ));
+        hub.register(Arc::clone(&dc) as Arc<dyn paw_channels::UiSurface>);
+        Some(dc)
+    } else {
+        None
+    };
+    let matrix = if let Some(mx_cfg) = &config.channels.matrix
+        && mx_cfg.enabled
+    {
+        let mx = Arc::new(MatrixSurface::new(
+            &mx_cfg.homeserver_url,
+            &mx_cfg.access_token,
+            &mx_cfg.owner_user_id,
+            &mx_cfg.room_id,
+            redactor.clone(),
+        ));
+        hub.register(Arc::clone(&mx) as Arc<dyn paw_channels::UiSurface>);
+        Some(mx)
+    } else {
+        None
+    };
+    let gateway = if config.gateway.enabled {
         let gw = Arc::new(GatewaySurface::new(redactor.clone(), 128));
         hub.register(Arc::clone(&gw) as Arc<dyn paw_channels::UiSurface>);
         Some(gw)
     } else {
         None
     };
-    (Arc::new(hub), telegram_surface, gateway_surface)
+    ChannelSurfaces {
+        hub: Arc::new(hub),
+        telegram,
+        discord,
+        matrix,
+        gateway,
+    }
 }
 
 async fn spawn_background_tasks(
     ctx: &Arc<DaemonContext>,
-    telegram_surface: Option<Arc<TelegramSurface>>,
-    gateway_surface: Option<Arc<GatewaySurface>>,
+    surfaces: ChannelSurfaces,
     gateway_cfg: paw_core::GatewayConfig,
     nodes_cfg: paw_core::NodesConfig,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>> {
@@ -196,10 +232,16 @@ async fn spawn_background_tasks(
         tokio::spawn(run_cron_loop(Arc::clone(ctx))),
         tokio::spawn(run_slack_listener_loop(Arc::clone(ctx))),
     ];
-    if let Some(tg) = telegram_surface {
+    if let Some(tg) = surfaces.telegram {
         bg_tasks.push(tokio::spawn(run_telegram_poll_loop(tg, Arc::clone(ctx))));
     }
-    if let (Some(listener), Some(gw_surface)) = (gw_listener, gateway_surface) {
+    if let Some(dc) = surfaces.discord {
+        bg_tasks.push(tokio::spawn(run_discord_poll_loop(dc, Arc::clone(ctx))));
+    }
+    if let Some(mx) = surfaces.matrix {
+        bg_tasks.push(tokio::spawn(run_matrix_sync_loop(mx, Arc::clone(ctx))));
+    }
+    if let (Some(listener), Some(gw_surface)) = (gw_listener, surfaces.gateway) {
         bg_tasks.push(tokio::spawn(run_gateway_loop(
             listener,
             Arc::clone(ctx),
@@ -220,7 +262,8 @@ async fn spawn_background_tasks(
 async fn serve_daemon(config: PawConfig, state_dir: PathBuf, redactor: Redactor) -> Result<()> {
     let db_path = state_dir.join("paw.sqlite3");
     let socket_path = PathBuf::from(expand_tilde(&config.daemon.socket_path));
-    let (hub, telegram_surface, gateway_surface) = build_channel_hub(&config, &redactor);
+    let surfaces = build_channel_hub(&config, &redactor);
+    let hub = Arc::clone(&surfaces.hub);
 
     let gateway_cfg = config.gateway.clone();
     let nodes_cfg = config.nodes.clone();
@@ -259,14 +302,7 @@ async fn serve_daemon(config: PawConfig, state_dir: PathBuf, redactor: Redactor)
 
     let listener = ipc::bind_socket(&socket_path)?;
     let shutdown = ShutdownSignal::install();
-    let bg_tasks = spawn_background_tasks(
-        &ctx,
-        telegram_surface,
-        gateway_surface,
-        gateway_cfg,
-        nodes_cfg,
-    )
-    .await?;
+    let bg_tasks = spawn_background_tasks(&ctx, surfaces, gateway_cfg, nodes_cfg).await?;
 
     let schema_version = runtime.store.lock().await.schema_version();
     let plugin_names: Vec<&str> = runtime
