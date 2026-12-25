@@ -59,11 +59,46 @@ timeout_secs = 600
 enabled = [] # e.g. ["briefing", "slack", "worktree-runner"]
 
 # Example out-of-process MCP plugin (any language: Rust, Go, Python, TypeScript)
+# Supports `transport = "stdio"` (with `command`) or `transport = "unix"` (with `socket_path`).
 # [[plugins.mcp]]
 # name = "github"
 # command = "github-mcp-server"
 # args = []
 # transport = "stdio"
+# timeout_secs = 30
 # max_risk_tier = "tier2_external"
+# [plugins.mcp.env]
+# GITHUB_TOKEN = "${PAW_GITHUB_TOKEN}"
 # [plugins.mcp.tool_overrides]
 # "github.delete_branch" = "tier3_destructive"
+
+# Reference Plugin 1 — Personalized Briefing (`plugins/briefing`)
+# [plugins.settings.briefing]
+# schedules = ["0 8 * * *", "0 20 * * *"]
+# interests_path = "~/.local/share/paw/memory/interests.md"
+# max_items = 15
+# [[plugins.settings.briefing.feeds]]
+# name = "rust_blog"
+# kind = "atom" # "rss", "atom", "hacker_news", or "github_releases"
+# url = "https://blog.rust-lang.org/feed.xml"
+
+# Reference Plugin 2 — Slack Socket Mode Listener & Triage (`plugins/slack`)
+# [plugins.settings.slack]
+# app_token = "${PAW_SLACK_APP_TOKEN}"
+# bot_token = "${PAW_SLACK_BOT_TOKEN}"
+# owner_user_id = "U01234567"
+# watched_channels = ["C01234567"]
+# muted_channels = []
+# watched_keywords = ["paw", "staging"]
+
+# Reference Plugin 3 — Isolated Worktree Runner (`plugins/worktree-runner`)
+# [plugins.settings.worktree-runner]
+# default_staging_branch = "staging"
+# [plugins.settings.worktree-runner.repos.paw]
+# path = "~/Projects/paw"
+# staging_branch = "staging"
+# auto_resolve_conflicts = false
+# [[plugins.settings.worktree-runner.repos.paw.verify_commands]]
+# command = "make"
+# args = ["verify"]
+# timeout_secs = 300

@@ -255,11 +255,32 @@ impl Store {
         req: &ApprovalRequest,
         created_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        self.insert_approval(req, None, created_at)
+    }
+
+    /// Persist a pending approval request alongside the redacted serialized pending tool call
+    /// so owner approval can resume execution even across daemon restarts.
+    pub fn create_approval_with_call(
+        &self,
+        req: &ApprovalRequest,
+        call_json: &str,
+        created_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let scrubbed_call = self.redactor.redact(call_json);
+        self.insert_approval(req, Some(&scrubbed_call), created_at)
+    }
+
+    fn insert_approval(
+        &self,
+        req: &ApprovalRequest,
+        call_json: Option<&str>,
+        created_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
         let scrubbed_summary = self.redactor.redact(&req.summary);
         self.conn.execute(
             "INSERT INTO approvals
-             (id, job_id, tool_name, args_hash, summary, risk_tier, status, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
+             (id, job_id, tool_name, args_hash, summary, risk_tier, status, created_at, expires_at, call_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?9)",
             params![
                 req.id.to_string(),
                 req.job_id.to_string(),
@@ -269,6 +290,7 @@ impl Store {
                 req.risk_tier.as_str(),
                 created_at.to_rfc3339(),
                 req.expires_at.to_rfc3339(),
+                call_json,
             ],
         )?;
         Ok(())
@@ -286,6 +308,32 @@ impl Store {
             )
             .optional()?
             .transpose()
+    }
+
+    pub fn get_approval_call_json(&self, id: Uuid) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT call_json FROM approvals WHERE id = ?1",
+                params![id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .map_or(Ok(None), Ok)
+    }
+
+    pub fn list_pending_approvals(&self) -> Result<Vec<ApprovalGrant>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, job_id, tool_name, args_hash, summary, risk_tier, status, issued_by,
+                    explicit_destructive_override, created_at, expires_at, decided_at,
+                    consumed_at, rejection_reason
+             FROM approvals WHERE status = 'pending' ORDER BY expires_at ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_approval)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
     }
 
     /// Record the owner's decision (`Approved` or `Rejected`) on a `pending`, non-expired approval.
@@ -454,6 +502,19 @@ impl Store {
         Ok(facts)
     }
 
+    /// Check whether `item_key` in `namespace` has already been seen.
+    pub fn is_seen(&self, namespace: &str, item_key: &str) -> Result<bool, StoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM seen_items WHERE namespace = ?1 AND item_key = ?2",
+                params![namespace, item_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     /// Mark an item key as seen in `namespace`. Returns `true` only on the first sighting.
     pub fn mark_seen(
         &self,
@@ -467,6 +528,40 @@ impl Store {
             params![namespace, item_key, now.to_rfc3339()],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Persist a redacted owner steering note for a job (e.g., from `/steer <id> <msg>`).
+    pub fn add_job_steering(
+        &self,
+        job_id: Uuid,
+        message: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Uuid, StoreError> {
+        let id = Uuid::new_v4();
+        let scrubbed = self.redactor.redact(message);
+        self.conn.execute(
+            "INSERT INTO job_steering (id, job_id, message, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                id.to_string(),
+                job_id.to_string(),
+                scrubbed,
+                now.to_rfc3339()
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_job_steering(&self, job_id: Uuid) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message FROM job_steering WHERE job_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![job_id.to_string()], |row| row.get::<_, String>(0))?;
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row?);
+        }
+        Ok(notes)
     }
 
     pub fn record_audit(&self, record: &AuditRecord) -> Result<(), StoreError> {
@@ -839,10 +934,16 @@ mod tests {
         let store = Store::open_in_memory(Redactor::default()).expect("in-memory store");
         let now = fixed_now();
         assert!(
+            !store
+                .is_seen("rss", "https://example.com/1")
+                .expect("check")
+        );
+        assert!(
             store
                 .mark_seen("rss", "https://example.com/1", now)
                 .expect("first")
         );
+        assert!(store.is_seen("rss", "https://example.com/1").expect("seen"));
         assert!(
             !store
                 .mark_seen("rss", "https://example.com/1", now)
@@ -853,5 +954,47 @@ mod tests {
                 .mark_seen("hn", "https://example.com/1", now)
                 .expect("different namespace")
         );
+    }
+
+    #[test]
+    fn approval_call_json_and_job_steering_persist_with_secret_redaction() {
+        let redactor = Redactor::new(["super-secret-value-42".to_owned()]);
+        let store = Store::open_in_memory(redactor).expect("in-memory store");
+        let now = fixed_now();
+        let job = Job::new("deploy staging", TrustLevel::OwnerDirect);
+        store.create_job(&job).expect("create job");
+
+        let req = ApprovalRequest {
+            id: Uuid::new_v4(),
+            job_id: job.id,
+            tool_name: "worktree.push_branch".into(),
+            args_hash: "deadbeef".into(),
+            summary: "Push staging".into(),
+            risk_tier: RiskTier::Tier2ExternalEffect,
+            expires_at: now + Duration::minutes(15),
+        };
+        let call_json = r#"{"id":"c1","name":"worktree.push_branch","arguments":{"branch":"staging","token":"super-secret-value-42"},"target_paths":[]}"#;
+        store
+            .create_approval_with_call(&req, call_json, now)
+            .expect("create with call");
+
+        let stored_call = store
+            .get_approval_call_json(req.id)
+            .expect("get call")
+            .expect("present");
+        assert!(!stored_call.contains("super-secret-value-42"));
+        assert!(stored_call.contains("[REDACTED]"));
+
+        let pending = store.list_pending_approvals().expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, req.id);
+
+        store
+            .add_job_steering(job.id, "skip e2e with key super-secret-value-42", now)
+            .expect("steer");
+        let notes = store.list_job_steering(job.id).expect("list steering");
+        assert_eq!(notes.len(), 1);
+        assert!(!notes[0].contains("super-secret-value-42"));
+        assert!(notes[0].contains("[REDACTED]"));
     }
 }

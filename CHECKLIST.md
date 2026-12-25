@@ -58,26 +58,26 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
   - [x] `paw status`, `jobs`, `logs`, `approve`, `reject`, `run`
 
 ### 1.3 Plugin Runtime & Reference Plugins
-- [ ] **`paw-plugins`**:
-  - [ ] Native Rust plugin trait + registry (decoupled from `paw-runtime`)
-  - [ ] Out-of-process **MCP client** (stdio + Unix socket transport) with declarative `config.toml` registration and per-tool risk-tier overrides
-  - [ ] Verify core compiles and runs with zero plugins enabled
-- [ ] **Plugin 1 — Personalized Briefing (`plugins/briefing`)**:
-  - [ ] Configurable RSS/Atom + GitHub/HN feed fetcher with SQLite deduplication (`seen_items`)
-  - [ ] Load personal interest profile (`memory/interests.md`) for ranking & filtering
-  - [ ] Cron schedule (morning/evening) + on-demand `/brief` command
-- [ ] **Plugin 2 — Slack Listener & Orchestrator (`plugins/slack`)**:
-  - [ ] Slack Socket Mode WebSocket listener emitting `ExternalUntrusted` events
-  - [ ] Deterministic pre-filter (mentions, DMs, watched channels/keywords, bot/noise suppression)
-  - [ ] Triage job: classify urgency, ping owner for urgent items, draft replies, or spawn isolated Tier 0/1 investigation jobs
-  - [ ] `slack.post_message` / `slack.reply_thread` gated at `Tier2ExternalEffect`
-- [ ] **Plugin 3 — Isolated Worktree Runner (`plugins/worktree-runner`)**:
-  - [ ] Repo allowlist validation (`allowed_repos` in config)
-  - [ ] Isolated `git worktree` creation under `<state_dir>/worktrees/<job_id>/` (never touching active workspace)
-  - [ ] Automated branch merge into staging + conflict detection (optional `ExternalCliExecutor` conflict resolution)
-  - [ ] Configurable per-repo test/build command execution with live progress streaming to chat
-  - [ ] Concise diff + test report + `Tier2` approval gate before `git push`
-  - [ ] Guaranteed worktree cleanup on completion, rejection, or timeout
+- [x] **`paw-plugins`**:
+  - [x] Native Rust plugin trait + registry (decoupled from `paw-runtime`)
+  - [x] Out-of-process **MCP client** (stdio + Unix socket transport) with declarative `config.toml` registration and per-tool risk-tier overrides
+  - [x] Verify core compiles and runs with zero plugins enabled
+- [x] **Plugin 1 — Personalized Briefing (`plugins/briefing`)**:
+  - [x] Configurable RSS/Atom + GitHub/HN feed fetcher with SQLite deduplication (`seen_items`)
+  - [x] Load personal interest profile (`memory/interests.md`) for ranking & filtering
+  - [x] Cron schedule (morning/evening) + on-demand `/brief` command
+- [x] **Plugin 2 — Slack Listener & Orchestrator (`plugins/slack`)**:
+  - [x] Slack Socket Mode WebSocket listener emitting `ExternalUntrusted` events
+  - [x] Deterministic pre-filter (mentions, DMs, watched channels/keywords, bot/noise suppression)
+  - [x] Triage job: classify urgency, ping owner for urgent items, draft replies, or spawn isolated Tier 0/1 investigation jobs
+  - [x] `slack.post_message` / `slack.reply_thread` gated at `Tier2ExternalEffect`
+- [x] **Plugin 3 — Isolated Worktree Runner (`plugins/worktree-runner`)**:
+  - [x] Repo allowlist validation (`allowed_repos` in config)
+  - [x] Isolated `git worktree` creation under `<state_dir>/worktrees/<job_id>/` (never touching active workspace)
+  - [x] Automated branch merge into staging + conflict detection (optional `ExternalCliExecutor` conflict resolution)
+  - [x] Configurable per-repo test/build command execution with live progress streaming to chat
+  - [x] Concise diff + test report + `Tier2` approval gate before `git push`
+  - [x] Guaranteed worktree cleanup on completion, rejection, or timeout
 
 ### 1.4 Deployment & 24/7 Soak Test
 - [ ] Add `deploy/pawd.service` (`systemd` unit with restart policy & hardened environment)
