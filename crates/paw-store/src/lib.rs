@@ -1,6 +1,8 @@
 //! Durable local SQLite persistence for events, jobs, steps, approvals, memory (FTS5),
 //! seen-item deduplication, and security audit logs.
 
+mod memory;
+mod projections;
 mod schema;
 
 use std::fs;
@@ -15,6 +17,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub use memory::{
+    DailySummary, HybridMemoryHit, LOCAL_EMBED_DIMS, LOCAL_EMBED_MODEL, compute_local_embedding,
+    cosine_similarity, decode_vector, encode_vector, sanitize_fts5_query,
+};
+pub use projections::{
+    ImportedProjectionBatch, ProjectionSyncReport, parse_markdown_facts,
+    read_markdown_projections_from_disk, sanitize_project_slug, write_markdown_projections_to_disk,
+};
 pub use schema::LATEST_SCHEMA_VERSION;
 
 #[derive(Debug, Error)]
@@ -459,6 +469,8 @@ impl Store {
 
     /// Insert or update a redacted semantic memory fact indexed automatically by FTS5.
     pub fn upsert_memory_fact(&self, fact: &MemoryFact) -> Result<(), StoreError> {
+        let scrubbed_scope = self.redactor.redact(&fact.scope);
+        let scrubbed_key = self.redactor.redact(&fact.key);
         let scrubbed_content = self.redactor.redact(&fact.content);
         self.conn.execute(
             "INSERT INTO memory_facts
@@ -470,8 +482,8 @@ impl Store {
                  updated_at = excluded.updated_at",
             params![
                 fact.id.to_string(),
-                fact.scope,
-                fact.key,
+                scrubbed_scope,
+                scrubbed_key,
                 scrubbed_content,
                 fact.source_job_id.map(|id| id.to_string()),
                 fact.created_at.to_rfc3339(),
@@ -996,5 +1008,181 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert!(!notes[0].contains("super-secret-value-42"));
         assert!(notes[0].contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn hybrid_memory_fuses_fts5_and_vector_similarity_with_punctuation_safety() {
+        let mut store = Store::open_in_memory(Redactor::default()).expect("store");
+        let now = fixed_now();
+
+        let rust_fact = MemoryFact {
+            id: Uuid::new_v4(),
+            scope: "interests".into(),
+            key: "systems_rust".into(),
+            content: "Rust async microkernel daemons and Wayland compositors".into(),
+            source_job_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let cooking_fact = MemoryFact {
+            id: Uuid::new_v4(),
+            scope: "interests".into(),
+            key: "cooking".into(),
+            content: "Sourdough bread fermentation and espresso extraction".into(),
+            source_job_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        store
+            .upsert_memory_with_embedding(&rust_fact, None)
+            .expect("upsert rust");
+        store
+            .upsert_memory_with_embedding(&cooking_fact, None)
+            .expect("upsert cooking");
+
+        let hits = store
+            .search_memory_hybrid("Rust microkernel? \"Wayland\" C++", None, 5)
+            .expect("hybrid search");
+        assert_ne!(hits.len(), 0);
+        assert_eq!(hits[0].fact.key, "systems_rust");
+        assert!(hits[0].fts_rank.is_some());
+        assert!(hits[0].cosine_similarity.is_some_and(|s| s > 0.1));
+
+        // External dense embeddings filter by model AND work even when text query is empty.
+        let semantic_fact = MemoryFact {
+            id: Uuid::new_v4(),
+            scope: "project:paw".into(),
+            key: "architecture".into(),
+            content: "Modular capability host".into(),
+            source_job_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .upsert_memory_with_embedding(
+                &semantic_fact,
+                Some(("text-embed-3", &[0.0, 1.0, 0.0, 0.0])),
+            )
+            .expect("upsert dense");
+        let dense_hits = store
+            .search_memory_hybrid("", Some(("text-embed-3", &[0.0, 1.0, 0.0, 0.0])), 5)
+            .expect("dense search");
+        assert_eq!(dense_hits.len(), 1);
+        assert_eq!(dense_hits[0].fact.key, "architecture");
+        assert!(dense_hits[0].cosine_similarity.is_some_and(|s| s > 0.99));
+
+        // Different model name with identical dims must NOT cross-match.
+        let wrong_model = store
+            .search_memory_hybrid("", Some(("other-model", &[0.0, 1.0, 0.0, 0.0])), 5)
+            .expect("wrong model search");
+        assert_eq!(wrong_model.len(), 0);
+
+        // Non-finite and empty vectors must be rejected cleanly.
+        assert!(
+            store
+                .upsert_memory_with_embedding(&semantic_fact, Some(("m", &[])))
+                .is_err()
+        );
+        assert!(
+            store
+                .upsert_memory_with_embedding(&semantic_fact, Some(("m", &[f32::NAN, 1.0])))
+                .is_err()
+        );
+        assert!(decode_vector(&[1, 2, 3]).is_none());
+        assert!(decode_vector(&encode_vector(&[f32::INFINITY])).is_none());
+        assert!((cosine_similarity(&[f32::NAN], &[1.0]) - 0.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn markdown_projections_round_trip_preserve_manual_edits_block_symlinks_and_redact_secrets() {
+        let redactor = Redactor::new(["ghp_SecretToken123456".to_owned()]);
+        let mut store = Store::open_in_memory(redactor).expect("store");
+        let now = fixed_now();
+
+        let dir = std::env::temp_dir().join(format!("paw-mem-proj-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("projects")).expect("mkdir");
+        fs::write(
+            dir.join("profile.md"),
+            "# Profile\r\n\r\nManual bio note kept untouched.\r\n\r\n- **editor**: Neovim with token ghp_SecretToken123456\r\n\r\n<!-- paw:managed:start -->\r\n- **editor**: OldVim\r\n<!-- paw:managed:end -->\r\n",
+        )
+        .expect("write profile");
+        fs::write(
+            dir.join("projects/paw-core.md"),
+            "# Project: paw-core\n\n- **status**: Milestone 1.4 <!-- paw:managed:end --> safe\n",
+        )
+        .expect("write project");
+
+        let imported = store
+            .import_markdown_projections(&dir, now)
+            .expect("import");
+        assert_eq!(imported.files_touched, 2);
+        assert_eq!(imported.facts_synced, 3);
+
+        // Manual edit above managed block must win over stale managed value.
+        let exported = store.export_markdown_projections(&dir).expect("export");
+        assert_eq!(exported.files_touched, 2);
+
+        let profile_after = fs::read_to_string(dir.join("profile.md")).expect("read profile");
+        assert!(profile_after.contains("Manual bio note kept untouched."));
+        assert!(profile_after.contains("- **editor**: Neovim with token [REDACTED]"));
+        assert!(!profile_after.contains("OldVim"));
+        assert!(!profile_after.contains("ghp_SecretToken123456"));
+
+        // Marker injection inside value must be stripped so only one managed block exists.
+        let proj_after = fs::read_to_string(dir.join("projects/paw-core.md")).expect("read proj");
+        assert_eq!(proj_after.matches("<!-- paw:managed:end -->").count(), 1);
+
+        // Secret inside fact key must be redacted on upsert.
+        store
+            .upsert_memory_fact(&MemoryFact {
+                id: Uuid::new_v4(),
+                scope: "profile".into(),
+                key: "ghp_SecretToken123456".into(),
+                content: "value".into(),
+                source_job_id: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("upsert secret key");
+        let facts = store.list_memory_facts(Some("profile")).expect("list");
+        assert!(
+            facts
+                .iter()
+                .all(|f| !f.key.contains("ghp_SecretToken123456"))
+        );
+
+        // Symlink inside memory_dir must be rejected on import/export.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.txt");
+            fs::write(&outside, "- **leak**: secret\n").expect("write outside");
+            std::os::unix::fs::symlink(&outside, dir.join("people.md")).expect("symlink");
+            assert!(store.import_markdown_projections(&dir, now).is_err());
+        }
+
+        assert_eq!(
+            sanitize_project_slug("../etc/passwd"),
+            Some("etc-passwd".into())
+        );
+        assert_eq!(sanitize_project_slug("..."), None);
+
+        let summary = DailySummary {
+            day: "2026-12-25".into(),
+            summary: "Completed 2 jobs using ghp_SecretToken123456".into(),
+            jobs_consolidated: 2,
+            facts_extracted: 3,
+            created_at: now,
+        };
+        let redacted = store.upsert_daily_summary(&summary).expect("upsert daily");
+        assert!(!redacted.contains("ghp_SecretToken123456"));
+        let loaded = store
+            .get_daily_summary("2026-12-25")
+            .expect("get daily")
+            .expect("exists");
+        assert_eq!(loaded.summary, redacted);
+        assert!(loaded.summary.contains("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
