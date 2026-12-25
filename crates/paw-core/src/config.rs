@@ -35,6 +35,78 @@ pub struct PawConfig {
     pub brains: BrainsConfig,
     #[serde(default)]
     pub plugins: PluginsConfig,
+    #[serde(default)]
+    pub gateway: GatewayConfig,
+    #[serde(default)]
+    pub nodes: NodesConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_gateway_bind_addr")]
+    pub bind_addr: String,
+    #[serde(default)]
+    pub auth_token: String,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: default_gateway_bind_addr(),
+            auth_token: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodesConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_nodes_bind_addr")]
+    pub bind_addr: String,
+    #[serde(default)]
+    pub shared_token: String,
+    /// Minimum risk tier enforced on all remote node tools unless overridden in `tool_overrides`.
+    #[serde(default = "default_node_min_risk_tier")]
+    pub default_min_risk_tier: RiskTier,
+    /// Explicit per-tool risk-tier overrides for remote node tools.
+    #[serde(default)]
+    pub tool_overrides: BTreeMap<String, RiskTier>,
+    /// Idle read timeout (seconds) before a silent remote node session is evicted.
+    #[serde(default = "default_node_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for NodesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: default_nodes_bind_addr(),
+            shared_token: String::new(),
+            default_min_risk_tier: default_node_min_risk_tier(),
+            tool_overrides: BTreeMap::new(),
+            idle_timeout_secs: default_node_idle_timeout_secs(),
+        }
+    }
+}
+
+fn default_gateway_bind_addr() -> String {
+    "127.0.0.1:8787".into()
+}
+
+fn default_nodes_bind_addr() -> String {
+    "127.0.0.1:8788".into()
+}
+
+fn default_node_min_risk_tier() -> RiskTier {
+    RiskTier::Tier2ExternalEffect
+}
+
+fn default_node_idle_timeout_secs() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +328,15 @@ impl PawConfig {
             }
         }
 
+        if self.gateway.enabled {
+            self.gateway.auth_token =
+                resolve_env_value(&self.gateway.auth_token, "gateway.auth_token", env_lookup)?;
+        }
+        if self.nodes.enabled {
+            self.nodes.shared_token =
+                resolve_env_value(&self.nodes.shared_token, "nodes.shared_token", env_lookup)?;
+        }
+
         Ok(())
     }
 
@@ -315,6 +396,34 @@ impl PawConfig {
         }
 
         self.validate_mcp_plugins()?;
+        self.validate_network_surfaces()?;
+        Ok(())
+    }
+
+    fn validate_network_surfaces(&self) -> Result<(), ConfigError> {
+        if self.gateway.enabled {
+            validate_socket_addr(&self.gateway.bind_addr, "gateway.bind_addr")?;
+            validate_secret_token(&self.gateway.auth_token, "gateway.auth_token")?;
+        }
+        if self.nodes.enabled {
+            validate_socket_addr(&self.nodes.bind_addr, "nodes.bind_addr")?;
+            validate_secret_token(&self.nodes.shared_token, "nodes.shared_token")?;
+            if self.nodes.idle_timeout_secs == 0 {
+                return Err(ConfigError::Validation {
+                    field: "nodes.idle_timeout_secs".into(),
+                    reason: "must be greater than zero".into(),
+                });
+            }
+        }
+        if self.gateway.enabled
+            && self.nodes.enabled
+            && self.gateway.bind_addr.trim() == self.nodes.bind_addr.trim()
+        {
+            return Err(ConfigError::Validation {
+                field: "nodes.bind_addr".into(),
+                reason: "cannot match gateway.bind_addr when both listeners are enabled".into(),
+            });
+        }
         Ok(())
     }
 
@@ -400,8 +509,40 @@ impl PawConfig {
                 secrets.push(secret.clone());
             }
         }
+        if self.gateway.enabled && !self.gateway.auth_token.is_empty() {
+            secrets.push(self.gateway.auth_token.clone());
+        }
+        if self.nodes.enabled && !self.nodes.shared_token.is_empty() {
+            secrets.push(self.nodes.shared_token.clone());
+        }
         secrets
     }
+}
+
+fn validate_socket_addr(raw: &str, field: &str) -> Result<(), ConfigError> {
+    if raw.trim().parse::<std::net::SocketAddr>().is_err() {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: format!("`{raw}` is not a valid IP:port socket address"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_secret_token(raw: &str, field: &str) -> Result<(), ConfigError> {
+    if raw.len() < 16 {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "must be at least 16 characters when enabled".into(),
+        });
+    }
+    if raw.trim() != raw || raw.chars().any(char::is_control) {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "must not contain leading/trailing whitespace or control characters".into(),
+        });
+    }
+    Ok(())
 }
 
 fn is_env_placeholder(raw: &str) -> bool {
@@ -643,5 +784,48 @@ GITHUB_TOKEN = "${PAW_GH_TOKEN}"
         .expect("valid mcp");
         assert_eq!(cfg.plugins.mcp.len(), 1);
         assert_eq!(cfg.collect_secrets(), vec!["ghp_super_secret_token_12345"]);
+    }
+
+    #[test]
+    fn gateway_and_nodes_config_validate_addrs_tokens_and_collect_secrets() {
+        let valid = r#"
+[gateway]
+enabled = true
+bind_addr = "127.0.0.1:8787"
+auth_token = "${PAW_GW_TOKEN}"
+
+[nodes]
+enabled = true
+bind_addr = "127.0.0.1:8788"
+shared_token = "${PAW_NODE_TOKEN}"
+"#;
+        let cfg = PawConfig::parse_and_resolve(valid, |k| match k {
+            "PAW_GW_TOKEN" => Some("gateway-secret-token-123456".into()),
+            "PAW_NODE_TOKEN" => Some("node-shared-token-123456".into()),
+            _ => None,
+        })
+        .expect("valid gateway+nodes");
+        assert_eq!(
+            cfg.nodes.default_min_risk_tier,
+            RiskTier::Tier2ExternalEffect
+        );
+        let secrets = cfg.collect_secrets();
+        assert!(secrets.contains(&"gateway-secret-token-123456".to_owned()));
+        assert!(secrets.contains(&"node-shared-token-123456".to_owned()));
+
+        for bad in [
+            "[gateway]\nenabled = true\nbind_addr = \"not-an-addr\"\nauth_token = \"0123456789abcdef\"\n",
+            "[gateway]\nenabled = true\nbind_addr = \"127.0.0.1:8787\"\nauth_token = \"short\"\n",
+            "[gateway]\nenabled = true\nbind_addr = \"127.0.0.1:8787\"\nauth_token = \" 0123456789abcdef \"\n",
+            "[gateway]\nenabled = true\nbind_addr = \"127.0.0.1:8787\"\nauth_token = \"0123456789abcdef\"\n[nodes]\nenabled = true\nbind_addr = \"127.0.0.1:8787\"\nshared_token = \"fedcba9876543210\"\n",
+        ] {
+            assert!(
+                matches!(
+                    PawConfig::parse_and_resolve(bad, |_| None).unwrap_err(),
+                    ConfigError::Validation { .. }
+                ),
+                "expected validation failure for:\n{bad}"
+            );
+        }
     }
 }
