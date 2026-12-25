@@ -1,0 +1,49 @@
+# Hardened systemd user service for pawd (24/7 personal autonomous agent daemon)
+#
+# Install for your Linux user (recommended on desktop or homelab):
+#   1. Build/install ~/.local/bin/pawd (via `./deploy/rollout.sh` or `cargo build --release`).
+#   2. Copy this unit and enable linger:
+#      mkdir -p ~/.config/systemd/user ~/.config/paw ~/.local/state/paw ~/.local/share/paw
+#      cp deploy/pawd.service ~/.config/systemd/user/pawd.service
+#      systemctl --user daemon-reload
+#      systemctl --user enable --now pawd.service
+#      loginctl enable-linger "$USER"
+#
+# For a system-wide unit under /etc/systemd/system/pawd.service:
+#   - Add `User=paw` and `Group=paw`, replace `%h` with `/var/lib/paw` and `/etc/paw`,
+#     and change `WantedBy=default.target` to `WantedBy=multi-user.target`.
+#   - In a privileged system unit you may also enable mount-namespace sandboxing
+#     (`ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=true`) together with
+#     explicit `ReadWritePaths=` for state/share dirs, every repo in `policy.allowed_repos`,
+#     and CLI cache/config dirs (~/.claude, ~/.cargo, ~/.cache).
+#   - Note: `MemoryDenyWriteExecute=true` is intentionally omitted because seccomp filters
+#     are inherited by child processes (e.g., `claude`, `agy`, Node.js/Python MCP servers)
+#     whose JIT runtimes require writable-executable mappings.
+
+[Unit]
+Description=paw 24/7 personal autonomous agent daemon
+Documentation=https://github.com/itsemon245/paw
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/pawd --config %h/.config/paw/config.toml
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/paw/env
+WorkingDirectory=%h/.local/state/paw
+Restart=on-failure
+RestartSec=5
+WatchdogSec=30
+TimeoutStartSec=30
+TimeoutStopSec=15
+UMask=0077
+
+# User-instance-compatible hardening (no mount-namespace CAP_SYS_ADMIN required)
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=default.target
