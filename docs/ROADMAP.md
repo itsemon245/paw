@@ -14,7 +14,7 @@ This roadmap sequences the project so every milestone delivers real daily utilit
 
 ---
 
-## Phase 1 (`v0.1`) — 24/7 Autonomous Core & Reference Plugins *(In Progress — M1.1 & M1.2 Done, M1.3 Next)*
+## Phase 1 (`v0.1`) — 24/7 Autonomous Core & Reference Plugins *(In Progress — M1.1–M1.3 Done, M1.4 Next)*
 **Goal:** Ship a lightweight, always-on personal helper agent running 24/7 with remote control, hard guardrails, and a modular plugin architecture.
 
 ### Milestone 1.1 — Kernel, Store & Policy Engine *(Done)*
@@ -27,13 +27,13 @@ This roadmap sequences the project so every milestone delivers real daily utilit
 - `paw-runtime` persisted/deduped `EventBus`, 5-field `CronScheduler`, deterministic `FastPathRouter`, and policy-gated `JobRunner` tool loop.
 - `paw-channels` surface-agnostic `ChannelHub` + **Telegram Bot** adapter (owner chat-ID allowlist, editable live job cards, inline `[Approve]` / `[Reject]` buttons, command parser) + `0600` Unix socket IPC (`paw` ↔ `pawd`).
 
-### Milestone 1.3 — Plugin Runtime & Three Reference Plugins *(Next)*
+### Milestone 1.3 — Plugin Runtime & Three Reference Plugins *(Done)*
 - `paw-plugins` native registry + out-of-process **MCP (stdio / Unix socket)** plugin host so new integrations can be added in any language without touching core.
 - Reference Plugin A: **Personalized Briefing** (cron + RSS/feeds + memory-based filtering).
 - Reference Plugin B: **Slack Triage & Background Orchestrator** (Socket Mode listener + fast filter + urgency triage + draft/investigate + approval-gated replies).
 - Reference Plugin C: **Isolated Worktree Runner** (`git worktree` isolation + merge-to-staging + test runner + diff report + approval-gated push + optional CLI coding-agent delegation).
 
-### Milestone 1.4 — 24/7 Operations & Hardening *(Planned)*
+### Milestone 1.4 — 24/7 Operations & Hardening *(Next)*
 - `systemd` service unit + watchdog + safe atomic rollout/rollback script (`deploy/rollout.sh`).
 - Daily spend/token caps, timeout handling, retry/backoff, and soak testing for 7 days of real daily use.
 

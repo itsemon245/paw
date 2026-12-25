@@ -145,7 +145,7 @@ Decouples *how reasoning and execution happen* from the daemon, supporting both 
 
 ### 2.6 `PluginHost` (In-Process + Out-of-Process MCP)
 To make adding new integrations effortless:
-- **Tier A — Native Rust plugins:** Compiled in or registered in `crates/plugins/*` for core/high-frequency capabilities (scheduler, git worktree, future Hyprland/PipeWire).
+- **Tier A — Native Rust plugins:** Compiled in or registered in `plugins/*` for core/high-frequency capabilities (scheduler, git worktree, future Hyprland/PipeWire).
 - **Tier B — Out-of-process MCP / JSON-RPC plugins:** Declared declaratively in `config.toml` (command, args, env, allowed risk ceiling, timeout). Any standard **MCP server** (existing community servers or tiny custom Python/Go/TS scripts you write in 30 minutes) works immediately as a first-class tool provider — still governed by the exact same `PolicyEngine`!
 
 ```toml
@@ -226,16 +226,16 @@ paw/
 │   ├── paw-policy/                # [Done][PROTECTED] PolicyEngine, taint rules, path guards, approval tokens
 │   ├── paw-store/                 # [Done] SQLite WAL migrations, jobs, steps, approvals, FTS5 memory, recovery
 │   ├── paw-llm/                   # [Done] BrainRouter (`agy`, `claude`, OpenAI-compat HTTP) with fallback
-│   ├── paw-plugins/               # [Next: M1.3] PluginHost trait, native registry, MCP stdio/socket client
+│   ├── paw-plugins/               # [Done] PluginRegistry, native trait, MCP stdio/socket client
 │   ├── paw-runtime/               # [Done] EventBus, CronScheduler, FastPathRouter, policy-gated JobRunner
 │   ├── paw-channels/              # [Done] UiSurface trait, ChannelHub, command parser, Telegram Bot adapter
-│   ├── paw-daemon/                # [Done] `pawd` binary, redacted tracing, `0600` Unix IPC, `--self-check`
+│   ├── paw-daemon/                # [Done] `pawd` binary, redacted tracing, `0600` Unix IPC, Telegram polling, `--self-check`
 │   ├── paw-cli/                   # [Done] `paw` CLI (`status`, `jobs`, `logs`, `approve`, `reject`, `cancel`, `run`)
 │   └── paw-harness/               # [Done][PROTECTED] Suppression lockdown, crate boundaries, anti-drift tests
-├── plugins/                       # Built-in reference plugins (decoupled from core; implemented in M1.3)
-│   ├── briefing/                  # Scheduled RSS/news/feed fetcher + personalized digest
-│   ├── slack/                     # Slack Socket Mode listener + read/draft/post tools
-│   └── worktree-runner/           # Isolated git worktree manager, merge-to-staging, test runner
+├── plugins/                       # [Done] Built-in reference plugins (decoupled from core; paw-core only)
+│   ├── briefing/                  # Scheduled RSS/Atom/HN/GitHub feed fetcher + personalized digest
+│   ├── slack/                     # Slack Socket Mode listener + pre-filter/triage + approval-gated tools
+│   └── worktree-runner/           # Isolated git worktree manager, merge-to-staging, test runner, Tier 2 push
 ├── skills/                        # [Planned] Declarative workflow prompts & playbooks (Markdown/TOML)
 ├── deploy/                        # [Planned: M1.4] systemd unit templates & safe-rollout script
 └── tests/                         # [Planned] End-to-end integration tests
