@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use paw_core::{ApprovalGrant, ApprovalRequest, AuditRecord, Job, JobStatus, JobStep, ToolSpec};
+use paw_core::{
+    ApprovalGrant, ApprovalRequest, AuditRecord, Job, JobStatus, JobStep, Tool, ToolSpec,
+};
 use paw_llm::{BrainError, BrainRequest, BrainRouter, ChatMessage, ProposedToolCall};
 use paw_policy::{AuthorizationContext, BudgetSnapshot, PolicyDecision, PolicyEngine};
 use paw_store::{Store, StoreError};
-use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -24,13 +24,10 @@ pub enum JobRunnerError {
     ToolFailed { tool: String, detail: String },
     #[error("job `{0}` not found")]
     JobNotFound(Uuid),
-}
-
-/// Executable tool handler registered with the runtime.
-#[async_trait]
-pub trait ToolHandler: Send + Sync {
-    fn spec(&self) -> ToolSpec;
-    async fn execute(&self, args: Value) -> Result<String, String>;
+    #[error("approval `{0}` has no persisted pending tool call")]
+    MissingPendingCall(Uuid),
+    #[error("failed encoding or decoding pending tool call for `{approval_id}`: {detail}")]
+    InvalidPendingCall { approval_id: Uuid, detail: String },
 }
 
 /// Outcome of driving a durable job through the policy-gated tool loop.
@@ -56,7 +53,7 @@ pub struct JobRunner {
     store: Arc<Mutex<Store>>,
     policy: Arc<PolicyEngine>,
     brain: Arc<BrainRouter>,
-    tools: BTreeMap<String, Arc<dyn ToolHandler>>,
+    tools: BTreeMap<String, Arc<dyn Tool>>,
     max_loop_turns: usize,
 }
 
@@ -75,13 +72,47 @@ impl JobRunner {
         }
     }
 
-    pub fn register_tool(&mut self, handler: Arc<dyn ToolHandler>) {
-        let name = handler.spec().name;
-        self.tools.insert(name, handler);
+    pub fn register_tool(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.spec().name;
+        self.tools.insert(name, tool);
+    }
+
+    pub fn register_tools(&mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) {
+        for tool in tools {
+            self.register_tool(tool);
+        }
     }
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
         self.tools.values().map(|h| h.spec()).collect()
+    }
+
+    /// Execute a single registered tool directly through `PolicyEngine::authorize`, budget checks,
+    /// and `audit_log` (used for deterministic local workflows such as `/brief` and cron triggers).
+    pub async fn run_direct_tool(
+        &self,
+        job: &mut Job,
+        call: &ProposedToolCall,
+        now: DateTime<Utc>,
+    ) -> Result<JobRunOutcome, JobRunnerError> {
+        match self
+            .execute_policy_gated_call(job, call, None, 0.0, now)
+            .await?
+        {
+            CallStepResult::Executed(output) => Ok(JobRunOutcome::Completed {
+                job: job.clone(),
+                final_text: output,
+            }),
+            CallStepResult::PausedForApproval(request) => Ok(JobRunOutcome::WaitingApproval {
+                job: job.clone(),
+                request,
+                pending_call: call.clone(),
+            }),
+            CallStepResult::Denied(reason) => Ok(JobRunOutcome::Denied {
+                job: job.clone(),
+                reason,
+            }),
+        }
     }
 
     /// Execute a newly created or queued job until completion, approval pause, or denial.
@@ -92,20 +123,27 @@ impl JobRunner {
         initial_prompt: &str,
         now: DateTime<Utc>,
     ) -> Result<JobRunOutcome, JobRunnerError> {
-        let mut job = {
+        let (mut job, steering_notes) = {
             let store = self.store.lock().await;
             let loaded = store
                 .get_job(job_id)?
                 .ok_or(JobRunnerError::JobNotFound(job_id))?;
+            let notes = store.list_job_steering(job_id)?;
             store.update_job_status(job_id, JobStatus::Running, now)?;
-            Job {
-                status: JobStatus::Running,
-                updated_at: now,
-                ..loaded
-            }
+            (
+                Job {
+                    status: JobStatus::Running,
+                    updated_at: now,
+                    ..loaded
+                },
+                notes,
+            )
         };
 
         let mut messages = vec![ChatMessage::user(initial_prompt)];
+        for note in steering_notes {
+            messages.push(ChatMessage::user(format!("[owner steering]\n{note}")));
+        }
         let tool_specs = self.tool_specs();
 
         for _ in 0..self.max_loop_turns {
@@ -163,6 +201,32 @@ impl JobRunner {
         })
     }
 
+    /// Load a persisted pending tool call for `approval_id` and resume execution through `PolicyEngine`.
+    pub async fn resume_approval(
+        &self,
+        approval_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<JobRunOutcome, JobRunnerError> {
+        let (job_id, call_json) = {
+            let store = self.store.lock().await;
+            let grant = store
+                .get_approval(approval_id)?
+                .ok_or(StoreError::ApprovalNotFound(approval_id))?;
+            let raw_call = store
+                .get_approval_call_json(approval_id)?
+                .ok_or(JobRunnerError::MissingPendingCall(approval_id))?;
+            (grant.job_id, raw_call)
+        };
+
+        let call: ProposedToolCall =
+            serde_json::from_str(&call_json).map_err(|err| JobRunnerError::InvalidPendingCall {
+                approval_id,
+                detail: err.to_string(),
+            })?;
+        self.execute_approved_call(job_id, approval_id, &call, now)
+            .await
+    }
+
     /// Resume a `WaitingApproval` job after the owner approved `approval_id`, verifying the
     /// grant via `PolicyEngine`, consuming it atomically, and executing the exact approved call.
     pub async fn execute_approved_call(
@@ -213,13 +277,13 @@ impl JobRunner {
         cost_usd: f64,
         now: DateTime<Utc>,
     ) -> Result<CallStepResult, JobRunnerError> {
-        let Some(handler) = self.tools.get(&call.name) else {
+        let Some(tool) = self.tools.get(&call.name) else {
             return Err(JobRunnerError::ToolFailed {
                 tool: call.name.clone(),
                 detail: "tool not registered".into(),
             });
         };
-        let spec = handler.spec();
+        let spec = tool.spec();
 
         let daily_spend_usd = {
             let store = self.store.lock().await;
@@ -243,7 +307,7 @@ impl JobRunner {
                 self.record_audit(Some(job.id), &spec, "allow", "authorized by policy", now)
                     .await?;
                 let output = self
-                    .invoke_and_record_step(job, handler.as_ref(), call, cost_usd, now)
+                    .invoke_and_record_step(job, tool.as_ref(), call, cost_usd, now)
                     .await?;
                 Ok(CallStepResult::Executed(output))
             }
@@ -263,14 +327,20 @@ impl JobRunner {
                 )
                 .await?;
                 let output = self
-                    .invoke_and_record_step(job, handler.as_ref(), call, cost_usd, now)
+                    .invoke_and_record_step(job, tool.as_ref(), call, cost_usd, now)
                     .await?;
                 Ok(CallStepResult::Executed(output))
             }
             PolicyDecision::RequireApproval(req) => {
+                let call_json = serde_json::to_string(call).map_err(|err| {
+                    JobRunnerError::InvalidPendingCall {
+                        approval_id: req.id,
+                        detail: err.to_string(),
+                    }
+                })?;
                 {
                     let store = self.store.lock().await;
-                    store.create_approval(&req, now)?;
+                    store.create_approval_with_call(&req, &call_json, now)?;
                     store.update_job_status(job.id, JobStatus::WaitingApproval, now)?;
                 }
                 job.status = JobStatus::WaitingApproval;
@@ -302,19 +372,26 @@ impl JobRunner {
     async fn invoke_and_record_step(
         &self,
         job: &mut Job,
-        handler: &dyn ToolHandler,
+        tool: &dyn Tool,
         call: &ProposedToolCall,
         cost_usd: f64,
         now: DateTime<Utc>,
     ) -> Result<String, JobRunnerError> {
         let started = Instant::now();
-        let output = handler
-            .execute(call.arguments.clone())
-            .await
-            .map_err(|detail| JobRunnerError::ToolFailed {
-                tool: call.name.clone(),
-                detail,
-            })?;
+        let output = match tool.execute(call.arguments.clone()).await {
+            Ok(out) => out,
+            Err(err) => {
+                let store = self.store.lock().await;
+                if let Err(db_err) = store.update_job_status(job.id, JobStatus::Failed, now) {
+                    warn!(job_id = %job.id, error = %db_err, "failed transitioning job to Failed after tool error");
+                }
+                job.status = JobStatus::Failed;
+                return Err(JobRunnerError::ToolFailed {
+                    tool: call.name.clone(),
+                    detail: err.to_string(),
+                });
+            }
+        };
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let next_step = job.step_count.saturating_add(1);
@@ -367,9 +444,10 @@ enum CallStepResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paw_core::{ApprovalDecision, Redactor, RiskTier, TrustLevel};
+    use async_trait::async_trait;
+    use paw_core::{ApprovalDecision, PluginError, Redactor, RiskTier, TrustLevel};
     use paw_llm::{BrainBackend, BrainResponse, UsageStats};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct SequenceBrain {
@@ -413,12 +491,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl ToolHandler for CountingTool {
+    impl Tool for CountingTool {
         fn spec(&self) -> ToolSpec {
             self.spec.clone()
         }
 
-        async fn execute(&self, _args: Value) -> Result<String, String> {
+        async fn execute(&self, _args: Value) -> Result<String, PluginError> {
             self.executions.fetch_add(1, Ordering::SeqCst);
             Ok("posted".into())
         }

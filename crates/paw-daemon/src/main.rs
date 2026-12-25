@@ -1,3 +1,4 @@
+mod dispatch;
 mod ipc;
 mod logging;
 
@@ -11,6 +12,11 @@ use paw_channels::{ChannelHub, TelegramSurface};
 use paw_core::{PawConfig, Redactor, expand_tilde};
 use paw_runtime::Runtime;
 use tracing::{info, warn};
+
+use crate::dispatch::{
+    ChannelHubProgressSink, DaemonContext, run_cron_loop, run_event_loop, run_slack_listener_loop,
+    run_telegram_poll_loop,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -47,26 +53,71 @@ async fn main() -> Result<()> {
         redactor.clone(),
     )?;
 
+    let state_dir = PathBuf::from(expand_tilde(&config.daemon.state_dir));
+
     if cli.self_check {
-        let runtime = Runtime::new_in_memory(config, redactor)?;
-        let schema_version = runtime.store.lock().await.schema_version();
-        info!(
-            node = %runtime.config.daemon.node_name,
-            schema_version,
-            profiles = runtime.config.brains.profiles.len(),
-            backends = runtime.config.brains.backends.len(),
-            mcp_plugins = runtime.config.plugins.mcp.len(),
-            "pawd initialized"
-        );
-        info!("self-check passed");
-        return Ok(());
+        return run_self_check(config, state_dir, redactor).await;
     }
 
-    let state_dir = PathBuf::from(expand_tilde(&config.daemon.state_dir));
+    serve_daemon(config, state_dir, redactor).await
+}
+
+async fn run_self_check(config: PawConfig, state_dir: PathBuf, redactor: Redactor) -> Result<()> {
+    let mut runtime = Runtime::new_in_memory(config, redactor.clone())?;
+    let hub = Arc::new(ChannelHub::with_redactor(redactor.clone()));
+    let _ = runtime
+        .attach_plugins(
+            state_dir,
+            redactor,
+            Arc::new(ChannelHubProgressSink::new(hub)),
+        )
+        .await?;
+    let schema_version = runtime.store.lock().await.schema_version();
+    info!(
+        node = %runtime.config.daemon.node_name,
+        schema_version,
+        profiles = runtime.config.brains.profiles.len(),
+        backends = runtime.config.brains.backends.len(),
+        registered_plugins = runtime.plugins.list().len(),
+        mcp_plugins = runtime.config.plugins.mcp.len(),
+        "pawd initialized"
+    );
+    info!("self-check passed");
+    Ok(())
+}
+
+async fn serve_daemon(config: PawConfig, state_dir: PathBuf, redactor: Redactor) -> Result<()> {
     let db_path = state_dir.join("paw.sqlite3");
     let socket_path = PathBuf::from(expand_tilde(&config.daemon.socket_path));
 
-    let runtime = Arc::new(Runtime::open(config, &db_path, redactor.clone())?);
+    let mut hub = ChannelHub::with_redactor(redactor.clone());
+    let telegram_surface = if let Some(tg_cfg) = &config.channels.telegram
+        && tg_cfg.enabled
+    {
+        let tg = Arc::new(TelegramSurface::new(
+            &tg_cfg.bot_token,
+            tg_cfg.owner_chat_id,
+            redactor.clone(),
+        ));
+        hub.register(Arc::clone(&tg) as Arc<dyn paw_channels::UiSurface>);
+        Some(tg)
+    } else {
+        None
+    };
+    let hub = Arc::new(hub);
+
+    let mut runtime = Runtime::open(config, &db_path, redactor.clone())?;
+    let builtins = Arc::new(
+        runtime
+            .attach_plugins(
+                state_dir,
+                redactor.clone(),
+                Arc::new(ChannelHubProgressSink::new(Arc::clone(&hub))),
+            )
+            .await?,
+    );
+    let runtime = Arc::new(runtime);
+
     let recovered = runtime
         .store
         .lock()
@@ -79,36 +130,51 @@ async fn main() -> Result<()> {
         );
     }
 
-    let mut hub = ChannelHub::new();
-    if let Some(tg_cfg) = &runtime.config.channels.telegram
-        && tg_cfg.enabled
-    {
-        hub.register(Arc::new(TelegramSurface::new(
-            &tg_cfg.bot_token,
-            tg_cfg.owner_chat_id,
-            redactor,
-        )));
-    }
-    let hub = Arc::new(hub);
+    let ctx = Arc::new(DaemonContext {
+        runtime: Arc::clone(&runtime),
+        hub: Arc::clone(&hub),
+        builtins: Arc::clone(&builtins),
+        redactor,
+    });
 
     let listener = ipc::bind_socket(&socket_path)?;
     let schema_version = runtime.store.lock().await.schema_version();
+    let plugin_names: Vec<&str> = runtime
+        .plugins
+        .list()
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
     info!(
         node = %runtime.config.daemon.node_name,
         schema_version,
         socket = %socket_path.display(),
         surfaces = ?hub.active_surface_names(),
+        plugins = ?plugin_names,
         "pawd listening"
     );
 
+    let event_task = tokio::spawn(run_event_loop(Arc::clone(&ctx)));
+    let cron_task = tokio::spawn(run_cron_loop(Arc::clone(&ctx)));
+    let slack_task = tokio::spawn(run_slack_listener_loop(Arc::clone(&ctx)));
+    let telegram_task =
+        telegram_surface.map(|tg| tokio::spawn(run_telegram_poll_loop(tg, Arc::clone(&ctx))));
+
     tokio::select! {
-        () = ipc::run_ipc_loop(listener, Arc::clone(&runtime), Arc::clone(&hub)) => {}
+        () = ipc::run_ipc_loop(listener, Arc::clone(&ctx)) => {}
         sig = tokio::signal::ctrl_c() => {
             if let Err(err) = sig {
                 warn!(error = %err, "signal listener error");
             }
             info!("shutdown signal received; stopping pawd");
         }
+    }
+
+    event_task.abort();
+    cron_task.abort();
+    slack_task.abort();
+    if let Some(handle) = telegram_task {
+        handle.abort();
     }
 
     if socket_path.exists()

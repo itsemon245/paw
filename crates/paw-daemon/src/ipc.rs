@@ -5,14 +5,12 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::Utc;
-use paw_channels::ChannelHub;
-use paw_core::{
-    ApprovalDecision, DaemonStatus, IpcRequest, IpcResponse, Job, JobStatus, TrustLevel,
-};
-use paw_runtime::Runtime;
+use paw_core::{ApprovalDecision, DaemonStatus, IpcRequest, IpcResponse, JobStatus, TrustLevel};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tracing::{info, warn};
+use tracing::warn;
+
+use crate::dispatch::DaemonContext;
 
 /// Bind an owner-only (`0600`) Unix domain socket for local `paw` CLI control.
 pub fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
@@ -30,11 +28,7 @@ pub fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
 }
 
 /// Serve a single newline-delimited JSON-RPC client connection.
-pub async fn handle_client(
-    stream: UnixStream,
-    runtime: Arc<Runtime>,
-    hub: Arc<ChannelHub>,
-) -> Result<()> {
+pub async fn handle_client(stream: UnixStream, ctx: Arc<DaemonContext>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -46,7 +40,7 @@ pub async fn handle_client(
             continue;
         }
         let response = match serde_json::from_str::<IpcRequest>(trimmed) {
-            Ok(req) => dispatch_request(req, &runtime, &hub).await,
+            Ok(req) => dispatch_request(req, &ctx).await,
             Err(err) => IpcResponse::Error {
                 message: format!("invalid IPC request JSON: {err}"),
             },
@@ -60,26 +54,27 @@ pub async fn handle_client(
     Ok(())
 }
 
-async fn dispatch_request(request: IpcRequest, runtime: &Runtime, hub: &ChannelHub) -> IpcResponse {
+async fn dispatch_request(request: IpcRequest, ctx: &Arc<DaemonContext>) -> IpcResponse {
     match request {
         IpcRequest::Status => {
-            let schema_version = runtime.store.lock().await.schema_version();
-            let plugins = runtime
+            let schema_version = ctx.runtime.store.lock().await.schema_version();
+            let plugins = ctx
+                .runtime
                 .plugins
                 .list()
                 .iter()
                 .map(|p| p.name.clone())
                 .collect();
             IpcResponse::Status(DaemonStatus {
-                node_name: runtime.config.daemon.node_name.clone(),
+                node_name: ctx.runtime.config.daemon.node_name.clone(),
                 schema_version,
-                active_surfaces: hub.active_surface_names(),
+                active_surfaces: ctx.hub.active_surface_names(),
                 registered_plugins: plugins,
-                configured_profiles: runtime.brain.profile_names(),
+                configured_profiles: ctx.runtime.brain.profile_names(),
             })
         }
         IpcRequest::ListJobs { limit } => {
-            let result = runtime.store.lock().await.list_jobs(limit);
+            let result = ctx.runtime.store.lock().await.list_jobs(limit);
             match result {
                 Ok(jobs) => IpcResponse::Jobs { jobs },
                 Err(err) => IpcResponse::Error {
@@ -88,7 +83,7 @@ async fn dispatch_request(request: IpcRequest, runtime: &Runtime, hub: &ChannelH
             }
         }
         IpcRequest::JobLogs { job_id } => {
-            let store = runtime.store.lock().await;
+            let store = ctx.runtime.store.lock().await;
             match store.get_job(job_id) {
                 Ok(Some(job)) => match store.list_job_steps(job_id) {
                     Ok(steps) => IpcResponse::JobLogs { job, steps },
@@ -107,28 +102,26 @@ async fn dispatch_request(request: IpcRequest, runtime: &Runtime, hub: &ChannelH
         IpcRequest::Approve {
             id,
             destructive_override,
-        } => {
-            handle_approval_decision(
-                runtime,
-                id,
-                &ApprovalDecision::Approved,
-                destructive_override,
-                "approved",
-            )
+        } => match ctx
+            .record_and_resume_approval(id, &ApprovalDecision::Approved, destructive_override)
             .await
-        }
-        IpcRequest::Reject { id, reason } => {
-            handle_approval_decision(
-                runtime,
-                id,
-                &ApprovalDecision::Rejected { reason },
-                false,
-                "rejected",
-            )
+        {
+            Ok(message) => IpcResponse::Ack { message },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::Reject { id, reason } => match ctx
+            .record_and_resume_approval(id, &ApprovalDecision::Rejected { reason }, false)
             .await
-        }
+        {
+            Ok(message) => IpcResponse::Ack { message },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
         IpcRequest::CancelJob { job_id } => {
-            let res = runtime.store.lock().await.update_job_status(
+            let res = ctx.runtime.store.lock().await.update_job_status(
                 job_id,
                 JobStatus::Cancelled,
                 Utc::now(),
@@ -145,72 +138,25 @@ async fn dispatch_request(request: IpcRequest, runtime: &Runtime, hub: &ChannelH
                 },
             }
         }
-        IpcRequest::RunPrompt { prompt, profile } => {
-            handle_run_prompt(runtime, hub, &prompt, profile).await
-        }
-    }
-}
-
-async fn handle_run_prompt(
-    runtime: &Runtime,
-    hub: &ChannelHub,
-    prompt: &str,
-    profile: Option<String>,
-) -> IpcResponse {
-    let title = prompt.chars().take(72).collect::<String>();
-    let job = Job::new(title, TrustLevel::OwnerDirect);
-    if let Err(err) = runtime.store.lock().await.create_job(&job) {
-        return IpcResponse::Error {
-            message: err.to_string(),
-        };
-    }
-    let selected_profile = profile.unwrap_or_else(|| "balanced".into());
-    hub.broadcast_job_card(&job, &format!("queued on profile `{selected_profile}`"))
-        .await;
-    info!(job_id = %job.id, profile = %selected_profile, "queued owner prompt job via IPC");
-    IpcResponse::JobSubmitted { job }
-}
-
-async fn handle_approval_decision(
-    runtime: &Runtime,
-    id: uuid::Uuid,
-    decision: &ApprovalDecision,
-    destructive_override: bool,
-    verb: &str,
-) -> IpcResponse {
-    let res = runtime.store.lock().await.decide_approval(
-        id,
-        decision,
-        TrustLevel::OwnerDirect,
-        destructive_override,
-        Utc::now(),
-    );
-    match res {
-        Ok(grant) => {
-            info!(
-                approval_id = %grant.id,
-                job_id = %grant.job_id,
-                decision = verb,
-                "owner recorded approval decision via IPC"
-            );
-            IpcResponse::Ack {
-                message: format!("{verb} `{}` for tool `{}`", grant.id, grant.tool_name),
-            }
-        }
-        Err(err) => IpcResponse::Error {
-            message: err.to_string(),
+        IpcRequest::RunPrompt { prompt, profile } => match ctx
+            .submit_and_spawn_job(&prompt, profile, TrustLevel::OwnerDirect)
+            .await
+        {
+            Ok(job) => IpcResponse::JobSubmitted { job },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
         },
     }
 }
 
-pub async fn run_ipc_loop(listener: UnixListener, runtime: Arc<Runtime>, hub: Arc<ChannelHub>) {
+pub async fn run_ipc_loop(listener: UnixListener, ctx: Arc<DaemonContext>) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let rt = Arc::clone(&runtime);
-                let h = Arc::clone(&hub);
+                let c = Arc::clone(&ctx);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_client(stream, rt, h).await {
+                    if let Err(err) = handle_client(stream, c).await {
                         warn!(error = %err, "IPC client session ended with error");
                     }
                 });
@@ -225,7 +171,10 @@ pub async fn run_ipc_loop(listener: UnixListener, runtime: Arc<Runtime>, hub: Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paw_channels::ChannelHub;
     use paw_core::{PawConfig, Redactor};
+    use paw_plugins::BuiltinHandles;
+    use paw_runtime::Runtime;
     use uuid::Uuid;
 
     async fn send_recv(stream: &mut UnixStream, req: &IpcRequest) -> IpcResponse {
@@ -252,8 +201,13 @@ mod tests {
         let runtime = Arc::new(
             Runtime::new_in_memory(PawConfig::default(), Redactor::default()).expect("rt"),
         );
-        let hub = Arc::new(ChannelHub::new());
-        let server_handle = tokio::spawn(run_ipc_loop(listener, runtime, hub));
+        let ctx = Arc::new(DaemonContext {
+            runtime,
+            hub: Arc::new(ChannelHub::new()),
+            builtins: Arc::new(BuiltinHandles::default()),
+            redactor: Redactor::default(),
+        });
+        let server_handle = tokio::spawn(run_ipc_loop(listener, ctx));
 
         let mut client = UnixStream::connect(&sock_path).await.expect("connect");
 

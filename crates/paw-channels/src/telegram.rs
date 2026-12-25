@@ -38,6 +38,14 @@ impl TelegramSurface {
 
     /// Filter an incoming Telegram update against `owner_chat_id` before parsing any command.
     pub fn extract_owner_command(&self, update: &TelegramUpdate) -> Option<OwnerCommand> {
+        self.extract_owner_action(update).map(|(cmd, _)| cmd)
+    }
+
+    /// Filter an incoming Telegram update against `owner_chat_id` and return `(command, callback_query_id)`.
+    pub fn extract_owner_action(
+        &self,
+        update: &TelegramUpdate,
+    ) -> Option<(OwnerCommand, Option<String>)> {
         if let Some(cb) = &update.callback_query {
             let chat_id = cb.message.as_ref().map(|m| m.chat.id)?;
             if chat_id != self.owner_chat_id {
@@ -49,7 +57,7 @@ impl TelegramSurface {
             }
             let data = cb.data.as_deref()?;
             return match parse_callback_action(data) {
-                Ok(cmd) => Some(cmd),
+                Ok(cmd) => Some((cmd, Some(cb.id.clone()))),
                 Err(err) => {
                     debug!(error = %err, "ignoring unrecognized Telegram callback");
                     None
@@ -67,7 +75,7 @@ impl TelegramSurface {
             }
             let text = msg.text.as_deref()?;
             return match parse_owner_command(text) {
-                Ok(cmd) => Some(cmd),
+                Ok(cmd) => Some((cmd, None)),
                 Err(err) => {
                     debug!(error = %err, "ignoring unparseable Telegram command");
                     None
@@ -76,6 +84,44 @@ impl TelegramSurface {
         }
 
         None
+    }
+
+    /// Acknowledge an inline keyboard callback press so Telegram clears the button spinner.
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+    ) -> Result<(), ChannelError> {
+        let url = format!("{}/answerCallbackQuery", self.api_base);
+        let mut payload = json!({
+            "callback_query_id": callback_query_id,
+        });
+        if let Some(note) = text {
+            let scrubbed = self.redactor.redact(note);
+            payload["text"] = json!(scrubbed.chars().take(180).collect::<String>());
+        }
+        let resp = self
+            .client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
+        let parsed: TelegramApiResponse<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
+        if !parsed.ok {
+            return Err(ChannelError::Transport(
+                self.redactor.redact(
+                    parsed
+                        .description
+                        .as_deref()
+                        .unwrap_or("answerCallbackQuery failed"),
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Fetch pending Telegram updates via long polling (`getUpdates`).
@@ -96,17 +142,16 @@ impl TelegramSurface {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ChannelError::Transport(e.to_string()))?;
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
 
         let parsed: TelegramApiResponse<Vec<TelegramUpdate>> = resp
             .json()
             .await
-            .map_err(|e| ChannelError::Transport(e.to_string()))?;
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
         if !parsed.ok {
             return Err(ChannelError::Transport(
-                parsed
-                    .description
-                    .unwrap_or_else(|| "telegram error".into()),
+                self.redactor
+                    .redact(parsed.description.as_deref().unwrap_or("telegram error")),
             ));
         }
         Ok(parsed.result.unwrap_or_default())
@@ -132,16 +177,19 @@ impl TelegramSurface {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| ChannelError::Transport(e.to_string()))?;
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
         let parsed: TelegramApiResponse<TelegramSentMessage> = resp
             .json()
             .await
-            .map_err(|e| ChannelError::Transport(e.to_string()))?;
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
         if !parsed.ok {
             return Err(ChannelError::Transport(
-                parsed
-                    .description
-                    .unwrap_or_else(|| "sendMessage failed".into()),
+                self.redactor.redact(
+                    parsed
+                        .description
+                        .as_deref()
+                        .unwrap_or("sendMessage failed"),
+                ),
             ));
         }
         Ok(parsed.result.map_or(0, |m| m.message_id))
@@ -161,16 +209,19 @@ impl TelegramSurface {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| ChannelError::Transport(e.to_string()))?;
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
         let parsed: TelegramApiResponse<serde_json::Value> = resp
             .json()
             .await
-            .map_err(|e| ChannelError::Transport(e.to_string()))?;
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
         if !parsed.ok {
             return Err(ChannelError::Transport(
-                parsed
-                    .description
-                    .unwrap_or_else(|| "editMessageText failed".into()),
+                self.redactor.redact(
+                    parsed
+                        .description
+                        .as_deref()
+                        .unwrap_or("editMessageText failed"),
+                ),
             ));
         }
         Ok(())
@@ -325,6 +376,27 @@ mod tests {
         assert_eq!(
             tg.extract_owner_command(&owner_cb),
             Some(OwnerCommand::Approve { approval_id: id })
+        );
+        assert_eq!(
+            tg.extract_owner_action(&owner_cb),
+            Some((
+                OwnerCommand::Approve { approval_id: id },
+                Some("cb2".into())
+            ))
+        );
+
+        let owner_msg = TelegramUpdate {
+            update_id: 4,
+            message: Some(TelegramMessage {
+                message_id: 13,
+                chat: TelegramChat { id: 424_242 },
+                text: Some("/brief".into()),
+            }),
+            callback_query: None,
+        };
+        assert_eq!(
+            tg.extract_owner_action(&owner_msg),
+            Some((OwnerCommand::Brief, None))
         );
     }
 }
