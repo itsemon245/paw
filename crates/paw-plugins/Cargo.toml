@@ -7,5 +7,25 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+plugin-briefing = ["dep:paw-plugin-briefing"]
+plugin-slack = ["dep:paw-plugin-slack"]
+plugin-worktree-runner = ["dep:paw-plugin-worktree-runner"]
+builtin-plugins = ["plugin-briefing", "plugin-slack", "plugin-worktree-runner"]
+
 [dependencies]
+async-trait.workspace = true
+chrono.workspace = true
 paw-core.workspace = true
+paw-plugin-briefing = { path = "../../plugins/briefing", optional = true }
+paw-plugin-slack = { path = "../../plugins/slack", optional = true }
+paw-plugin-worktree-runner = { path = "../../plugins/worktree-runner", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
