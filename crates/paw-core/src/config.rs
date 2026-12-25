@@ -147,16 +147,37 @@ pub struct PluginsConfig {
     pub enabled: Vec<String>,
     #[serde(default)]
     pub mcp: Vec<McpPluginConfig>,
+    #[serde(default)]
+    pub settings: BTreeMap<String, toml::Value>,
+    #[serde(skip)]
+    resolved_secrets: Vec<String>,
+}
+
+impl PluginsConfig {
+    pub fn is_enabled(&self, name: &str) -> bool {
+        self.enabled.iter().any(|entry| entry == name)
+    }
+
+    pub fn plugin_settings(&self, name: &str) -> Option<&toml::Value> {
+        self.settings.get(name)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpPluginConfig {
     pub name: String,
-    pub command: String,
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub socket_path: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(default = "default_mcp_transport")]
     pub transport: String,
+    #[serde(default = "default_mcp_timeout_secs")]
+    pub timeout_secs: u64,
     #[serde(default = "default_mcp_max_risk_tier")]
     pub max_risk_tier: RiskTier,
     #[serde(default)]
@@ -206,10 +227,39 @@ impl PawConfig {
             }
         }
 
+        self.plugins.resolved_secrets.clear();
+        let enabled_plugins = self.plugins.enabled.clone();
+        for (plugin_name, value) in &mut self.plugins.settings {
+            if !enabled_plugins.iter().any(|name| name == plugin_name) {
+                continue;
+            }
+            let prefix = format!("plugins.settings.{plugin_name}");
+            resolve_toml_value_secrets(
+                value,
+                &prefix,
+                false,
+                env_lookup,
+                &mut self.plugins.resolved_secrets,
+            )?;
+        }
+
+        for mcp in &mut self.plugins.mcp {
+            let mcp_name = mcp.name.clone();
+            for (env_key, env_val) in &mut mcp.env {
+                let field = format!("plugins.mcp.{mcp_name}.env.{env_key}");
+                let was_placeholder = is_env_placeholder(env_val);
+                let resolved = resolve_env_value(env_val, &field, env_lookup)?;
+                if (was_placeholder || looks_like_secret_key(env_key)) && !resolved.is_empty() {
+                    self.plugins.resolved_secrets.push(resolved.clone());
+                }
+                *env_val = resolved;
+            }
+        }
+
         Ok(())
     }
 
-    /// Validate invariants across profiles, policy limits, and enabled channels.
+    /// Validate invariants across profiles, policy limits, enabled channels, and MCP plugins.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.daemon.node_name.trim().is_empty() {
             return Err(ConfigError::Validation {
@@ -264,6 +314,66 @@ impl PawConfig {
             }
         }
 
+        self.validate_mcp_plugins()?;
+        Ok(())
+    }
+
+    fn validate_mcp_plugins(&self) -> Result<(), ConfigError> {
+        let mut seen_mcp = std::collections::BTreeSet::new();
+        for mcp in &self.plugins.mcp {
+            if mcp.name.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "plugins.mcp.name".into(),
+                    reason: "MCP plugin name cannot be empty".into(),
+                });
+            }
+            if !seen_mcp.insert(mcp.name.clone()) {
+                return Err(ConfigError::Validation {
+                    field: format!("plugins.mcp.{}", mcp.name),
+                    reason: "duplicate MCP plugin name".into(),
+                });
+            }
+            if mcp.timeout_secs == 0 {
+                return Err(ConfigError::Validation {
+                    field: format!("plugins.mcp.{}.timeout_secs", mcp.name),
+                    reason: "must be greater than zero".into(),
+                });
+            }
+            match mcp.transport.as_str() {
+                "stdio" => {
+                    if mcp
+                        .command
+                        .as_deref()
+                        .is_none_or(|cmd| cmd.trim().is_empty())
+                    {
+                        return Err(ConfigError::Validation {
+                            field: format!("plugins.mcp.{}.command", mcp.name),
+                            reason: "stdio transport requires a non-empty `command`".into(),
+                        });
+                    }
+                }
+                "unix" => {
+                    if mcp
+                        .socket_path
+                        .as_deref()
+                        .is_none_or(|path| path.trim().is_empty())
+                    {
+                        return Err(ConfigError::Validation {
+                            field: format!("plugins.mcp.{}.socket_path", mcp.name),
+                            reason: "unix transport requires a non-empty `socket_path`".into(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(ConfigError::Validation {
+                        field: format!("plugins.mcp.{}.transport", mcp.name),
+                        reason: format!(
+                            "unsupported MCP transport `{other}` (expected `stdio` or `unix`)"
+                        ),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -285,8 +395,70 @@ impl PawConfig {
                 secrets.push(key.clone());
             }
         }
+        for secret in &self.plugins.resolved_secrets {
+            if !secret.is_empty() {
+                secrets.push(secret.clone());
+            }
+        }
         secrets
     }
+}
+
+fn is_env_placeholder(raw: &str) -> bool {
+    raw.starts_with("${") && raw.ends_with('}')
+}
+
+fn looks_like_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("api_key")
+        || lower.ends_with("_key")
+        || lower.contains("auth")
+        || lower.contains("cookie")
+        || lower.contains("credential")
+        || lower.contains("bearer")
+}
+
+fn resolve_toml_value_secrets<F>(
+    value: &mut toml::Value,
+    field: &str,
+    secret_key: bool,
+    env_lookup: &F,
+    collected: &mut Vec<String>,
+) -> Result<(), ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match value {
+        toml::Value::String(raw) => {
+            let was_placeholder = is_env_placeholder(raw);
+            let resolved = resolve_env_value(raw, field, env_lookup)?;
+            if (was_placeholder || secret_key) && !resolved.is_empty() {
+                collected.push(resolved.clone());
+            }
+            *raw = resolved;
+        }
+        toml::Value::Array(items) => {
+            for (idx, item) in items.iter_mut().enumerate() {
+                let child_field = format!("{field}[{idx}]");
+                resolve_toml_value_secrets(item, &child_field, secret_key, env_lookup, collected)?;
+            }
+        }
+        toml::Value::Table(table) => {
+            for (key, entry) in table.iter_mut() {
+                let child_field = format!("{field}.{key}");
+                let is_secret = secret_key || looks_like_secret_key(key);
+                resolve_toml_value_secrets(entry, &child_field, is_secret, env_lookup, collected)?;
+            }
+        }
+        toml::Value::Integer(_)
+        | toml::Value::Float(_)
+        | toml::Value::Boolean(_)
+        | toml::Value::Datetime(_) => {}
+    }
+    Ok(())
 }
 
 /// Resolve a `${VAR}` placeholder if present; literal strings pass through unchanged.
@@ -346,6 +518,9 @@ fn default_timeout_secs() -> u64 {
 fn default_mcp_transport() -> String {
     "stdio".into()
 }
+fn default_mcp_timeout_secs() -> u64 {
+    30
+}
 fn default_mcp_max_risk_tier() -> RiskTier {
     RiskTier::Tier2ExternalEffect
 }
@@ -403,5 +578,70 @@ fast = ["does_not_exist"]
 "#;
         let err = PawConfig::parse_and_resolve(toml, |_| None).unwrap_err();
         assert!(matches!(err, ConfigError::Validation { .. }));
+    }
+
+    #[test]
+    fn disabled_plugin_settings_skip_env_resolution_while_enabled_registers_secrets() {
+        let disabled_toml = r#"
+[plugins]
+enabled = []
+
+[plugins.settings.slack]
+app_token = "${PAW_SLACK_APP_TOKEN}"
+bot_token = "${PAW_SLACK_BOT_TOKEN}"
+owner_user_id = "U12345"
+"#;
+        let disabled = PawConfig::parse_and_resolve(disabled_toml, |_| None).expect("disabled ok");
+        assert_eq!(disabled.collect_secrets(), Vec::<String>::new());
+
+        let enabled_toml = r#"
+[plugins]
+enabled = ["slack"]
+
+[plugins.settings.slack]
+app_token = "${PAW_SLACK_APP_TOKEN}"
+bot_token = "xoxb-literal-secret-value"
+owner_user_id = "U12345"
+"#;
+        let enabled = PawConfig::parse_and_resolve(enabled_toml, |k| {
+            (k == "PAW_SLACK_APP_TOKEN").then(|| "xapp-resolved-secret-value".into())
+        })
+        .expect("enabled ok");
+        let secrets = enabled.collect_secrets();
+        assert!(secrets.contains(&"xapp-resolved-secret-value".to_owned()));
+        assert!(secrets.contains(&"xoxb-literal-secret-value".to_owned()));
+        assert!(!secrets.contains(&"U12345".to_owned()));
+    }
+
+    #[test]
+    fn mcp_config_validates_transport_targets_and_resolves_env_secrets() {
+        let bad_unix = r#"
+[[plugins.mcp]]
+name = "local_sock"
+transport = "unix"
+"#;
+        assert!(matches!(
+            PawConfig::parse_and_resolve(bad_unix, |_| None).unwrap_err(),
+            ConfigError::Validation { .. }
+        ));
+
+        let valid_mcp = r#"
+[[plugins.mcp]]
+name = "github"
+command = "github-mcp-server"
+transport = "stdio"
+timeout_secs = 15
+max_risk_tier = "tier2_external"
+[plugins.mcp.env]
+GITHUB_TOKEN = "${PAW_GH_TOKEN}"
+[plugins.mcp.tool_overrides]
+"github.delete_branch" = "tier3_destructive"
+"#;
+        let cfg = PawConfig::parse_and_resolve(valid_mcp, |k| {
+            (k == "PAW_GH_TOKEN").then(|| "ghp_super_secret_token_12345".into())
+        })
+        .expect("valid mcp");
+        assert_eq!(cfg.plugins.mcp.len(), 1);
+        assert_eq!(cfg.collect_secrets(), vec!["ghp_super_secret_token_12345"]);
     }
 }

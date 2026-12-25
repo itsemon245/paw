@@ -836,6 +836,7 @@ dependencies = [
 name = "paw-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "serde",
  "serde_json",
@@ -850,10 +851,13 @@ name = "paw-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "paw-channels",
  "paw-core",
+ "paw-llm",
+ "paw-plugins",
  "paw-runtime",
  "serde_json",
  "tokio",
@@ -888,28 +892,70 @@ dependencies = [
 name = "paw-plugin-briefing"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "chrono",
  "paw-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "paw-plugin-slack"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "chrono",
  "paw-core",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "paw-plugin-worktree-runner"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "paw-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "paw-plugins"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "chrono",
  "paw-core",
+ "paw-plugin-briefing",
+ "paw-plugin-slack",
+ "paw-plugin-worktree-runner",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
