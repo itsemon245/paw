@@ -994,6 +994,7 @@ dependencies = [
  "paw-core",
  "rusqlite",
  "serde_json",
+ "sha2",
  "thiserror",
  "uuid",
 ]
