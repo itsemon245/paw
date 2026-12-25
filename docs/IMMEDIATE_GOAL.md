@@ -71,8 +71,8 @@ To ship fast and keep the core rock-solid, `v0.1` intentionally defers:
 
 ## Current Progress Snapshot
 
-- **Done:** Phase 0 bootstrap + guardrails/CI, Milestone 1.1 (`paw-core`, `paw-policy`, `paw-store` SQLite WAL + FTS5 + crash recovery), Milestone 1.2 (`paw-llm` `agy`/`claude`/HTTP router, `paw-runtime` event bus/cron/job runner, `paw-channels` `ChannelHub`/Telegram, and `paw` ↔ `pawd` Unix IPC), and Milestone 1.3 (`paw-plugins` native + out-of-process MCP stdio/Unix-socket host, the three decoupled reference plugins `briefing`, `slack`, and `worktree-runner`, plus live Telegram polling, command dispatch, and persisted approval resumption in `pawd`).
-- **Up Next (Milestone 1.4):** `deploy/pawd.service`, `deploy/rollout.sh` atomic swap + rollback, and a 7-day real-world soak test. See [CHECKLIST.md](../CHECKLIST.md) for exact item tracking.
+- **Done:** Phase 0 bootstrap + guardrails/CI, Milestone 1.1 (`paw-core`, `paw-policy`, `paw-store` SQLite WAL + FTS5 + crash recovery), Milestone 1.2 (`paw-llm` `agy`/`claude`/HTTP router, `paw-runtime` event bus/cron/job runner, `paw-channels` `ChannelHub`/Telegram, and `paw` ↔ `pawd` Unix IPC), Milestone 1.3 (`paw-plugins` native + out-of-process MCP stdio/Unix-socket host, the three decoupled reference plugins `briefing`, `slack`, and `worktree-runner`, plus live Telegram polling, command dispatch, and persisted approval resumption in `pawd`), and Milestone 1.4 ops automation (`deploy/pawd.service`, `deploy/rollout.sh` atomic swap + auto-rollback, `sd_notify`/watchdog, and backoff hardening).
+- **Up Next:** 7-day real-world soak test on a live Linux host, and Phase 2 (`v0.2`) memory, Gateway API, `paw-node`, and channel/MCP expansion. See [CHECKLIST.md](../CHECKLIST.md) for exact item tracking.
 
 ## Definition of Done for v0.1
 

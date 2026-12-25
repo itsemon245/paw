@@ -502,9 +502,11 @@ fn summarize_outcome(outcome: &JobRunOutcome) -> String {
 /// Long-polling loop fetching owner messages and inline button callbacks from Telegram.
 pub async fn run_telegram_poll_loop(telegram: Arc<TelegramSurface>, ctx: Arc<DaemonContext>) {
     let mut offset: Option<i64> = None;
+    let mut backoff = crate::systemd::Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
     loop {
         match telegram.poll_updates(offset, 25).await {
             Ok(updates) => {
+                backoff.reset();
                 for update in updates {
                     offset = Some(update.update_id.saturating_add(1));
                     let Some((cmd, callback_id)) = telegram.extract_owner_action(&update) else {
@@ -523,8 +525,13 @@ pub async fn run_telegram_poll_loop(telegram: Arc<TelegramSurface>, ctx: Arc<Dae
                 }
             }
             Err(err) => {
-                warn!(error = %err, "Telegram getUpdates polling error; backing off");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                let wait = backoff.next_delay();
+                warn!(
+                    error = %err,
+                    backoff_secs = wait.as_secs(),
+                    "Telegram getUpdates polling error; backing off"
+                );
+                tokio::time::sleep(wait).await;
             }
         }
     }
