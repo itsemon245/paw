@@ -33,9 +33,9 @@ This roadmap sequences the project so every milestone delivers real daily utilit
 - Reference Plugin B: **Slack Triage & Background Orchestrator** (Socket Mode listener + fast filter + urgency triage + draft/investigate + approval-gated replies).
 - Reference Plugin C: **Isolated Worktree Runner** (`git worktree` isolation + merge-to-staging + test runner + diff report + approval-gated push + optional CLI coding-agent delegation).
 
-### Milestone 1.4 — 24/7 Operations & Hardening *(Next)*
-- `systemd` service unit + watchdog + safe atomic rollout/rollback script (`deploy/rollout.sh`).
-- Daily spend/token caps, timeout handling, retry/backoff, and soak testing for 7 days of real daily use.
+### Milestone 1.4 — 24/7 Operations & Hardening *(In Progress — Service & Rollout Done; 7-Day Soak Pending Local Host)*
+- Hardened `systemd` service unit (`deploy/pawd.service`), native `sd_notify` / watchdog heartbeats + `SIGTERM` shutdown, capped exponential backoff, and safe atomic rollout/rollback script (`deploy/rollout.sh`).
+- Remaining on local 24/7 host: 7-day soak test tuning noise filters, budgets, and prompt templates.
 
 **Exit criteria:** All criteria in [docs/IMMEDIATE_GOAL.md](IMMEDIATE_GOAL.md#definition-of-done-for-v01) pass in daily use.
 

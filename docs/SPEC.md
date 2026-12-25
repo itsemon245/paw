@@ -237,7 +237,7 @@ paw/
 │   ├── slack/                     # Slack Socket Mode listener + pre-filter/triage + approval-gated tools
 │   └── worktree-runner/           # Isolated git worktree manager, merge-to-staging, test runner, Tier 2 push
 ├── skills/                        # [Planned] Declarative workflow prompts & playbooks (Markdown/TOML)
-├── deploy/                        # [Planned: M1.4] systemd unit templates & safe-rollout script
+├── deploy/                        # [Done] Hardened systemd unit, rollout/rollback script, ops guide
 └── tests/                         # [Planned] End-to-end integration tests
 ```
 
