@@ -46,6 +46,7 @@ fn scrub_prefixed_tokens(input: &str) -> String {
         "gho_",
         "github_pat_",
         "AIza",
+        "syt_",
     ];
 
     let mut result = String::with_capacity(input.len());

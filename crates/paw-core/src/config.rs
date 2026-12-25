@@ -170,6 +170,10 @@ impl Default for PolicyConfig {
 pub struct ChannelsConfig {
     #[serde(default)]
     pub telegram: Option<TelegramChannelConfig>,
+    #[serde(default)]
+    pub discord: Option<DiscordChannelConfig>,
+    #[serde(default)]
+    pub matrix: Option<MatrixChannelConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +184,50 @@ pub struct TelegramChannelConfig {
     pub bot_token: String,
     #[serde(default)]
     pub owner_chat_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscordChannelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default = "default_discord_api_base")]
+    pub api_base: String,
+}
+
+impl Default for DiscordChannelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token: String::new(),
+            owner_user_id: String::new(),
+            channel_id: String::new(),
+            api_base: default_discord_api_base(),
+        }
+    }
+}
+
+fn default_discord_api_base() -> String {
+    "https://discord.com/api/v10".into()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MatrixChannelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub homeserver_url: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub room_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -288,6 +336,18 @@ impl PawConfig {
             tg.bot_token =
                 resolve_env_value(&tg.bot_token, "channels.telegram.bot_token", env_lookup)?;
         }
+        if let Some(dc) = &mut self.channels.discord
+            && dc.enabled
+        {
+            dc.bot_token =
+                resolve_env_value(&dc.bot_token, "channels.discord.bot_token", env_lookup)?;
+        }
+        if let Some(mx) = &mut self.channels.matrix
+            && mx.enabled
+        {
+            mx.access_token =
+                resolve_env_value(&mx.access_token, "channels.matrix.access_token", env_lookup)?;
+        }
 
         for (name, backend) in &mut self.brains.backends {
             if let BrainBackendConfig::OpenaiCompat {
@@ -361,22 +421,7 @@ impl PawConfig {
             });
         }
 
-        if let Some(tg) = &self.channels.telegram
-            && tg.enabled
-        {
-            if tg.bot_token.trim().is_empty() {
-                return Err(ConfigError::Validation {
-                    field: "channels.telegram.bot_token".into(),
-                    reason: "must be set when Telegram channel is enabled".into(),
-                });
-            }
-            if tg.owner_chat_id == 0 {
-                return Err(ConfigError::Validation {
-                    field: "channels.telegram.owner_chat_id".into(),
-                    reason: "must be a non-zero verified owner chat ID when enabled".into(),
-                });
-            }
-        }
+        self.validate_channels()?;
 
         for (profile, chain) in &self.brains.profiles {
             if chain.is_empty() {
@@ -397,6 +442,45 @@ impl PawConfig {
 
         self.validate_mcp_plugins()?;
         self.validate_network_surfaces()?;
+        Ok(())
+    }
+
+    fn validate_channels(&self) -> Result<(), ConfigError> {
+        if let Some(tg) = &self.channels.telegram
+            && tg.enabled
+        {
+            if tg.bot_token.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "channels.telegram.bot_token".into(),
+                    reason: "must be set when Telegram channel is enabled".into(),
+                });
+            }
+            if tg.owner_chat_id == 0 {
+                return Err(ConfigError::Validation {
+                    field: "channels.telegram.owner_chat_id".into(),
+                    reason: "must be a non-zero verified owner chat ID when enabled".into(),
+                });
+            }
+        }
+
+        if let Some(dc) = &self.channels.discord
+            && dc.enabled
+        {
+            validate_non_empty_token(&dc.bot_token, "channels.discord.bot_token")?;
+            validate_discord_snowflake(&dc.owner_user_id, "channels.discord.owner_user_id")?;
+            validate_discord_snowflake(&dc.channel_id, "channels.discord.channel_id")?;
+            validate_http_url(&dc.api_base, "channels.discord.api_base")?;
+        }
+
+        if let Some(mx) = &self.channels.matrix
+            && mx.enabled
+        {
+            validate_http_url(&mx.homeserver_url, "channels.matrix.homeserver_url")?;
+            validate_non_empty_token(&mx.access_token, "channels.matrix.access_token")?;
+            validate_matrix_id(&mx.owner_user_id, '@', "channels.matrix.owner_user_id")?;
+            validate_matrix_id(&mx.room_id, '!', "channels.matrix.room_id")?;
+        }
+
         Ok(())
     }
 
@@ -495,6 +579,18 @@ impl PawConfig {
         {
             secrets.push(tg.bot_token.clone());
         }
+        if let Some(dc) = &self.channels.discord
+            && dc.enabled
+            && !dc.bot_token.is_empty()
+        {
+            secrets.push(dc.bot_token.clone());
+        }
+        if let Some(mx) = &self.channels.matrix
+            && mx.enabled
+            && !mx.access_token.is_empty()
+        {
+            secrets.push(mx.access_token.clone());
+        }
         for backend in self.brains.backends.values() {
             if let BrainBackendConfig::OpenaiCompat {
                 api_key: Some(key), ..
@@ -517,6 +613,109 @@ impl PawConfig {
         }
         secrets
     }
+}
+
+fn validate_non_empty_token(raw: &str, field: &str) -> Result<(), ConfigError> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "must be non-empty without whitespace or control characters".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_discord_snowflake(raw: &str, field: &str) -> Result<(), ConfigError> {
+    if raw.is_empty() || raw.len() > 22 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "must be a numeric Discord snowflake ID (1-22 digits)".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_http_url(raw: &str, field: &str) -> Result<(), ConfigError> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#'))
+    {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "must be a clean URL without whitespace, userinfo, query, or fragment".into(),
+        });
+    }
+    let (is_http, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        (false, r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        (true, r)
+    } else {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "must start with https:// (or loopback http://)".into(),
+        });
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(ConfigError::Validation {
+                field: field.into(),
+                reason: "unterminated IPv6 host literal".into(),
+            });
+        };
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else if tail.is_empty() {
+            None
+        } else {
+            return Err(ConfigError::Validation {
+                field: field.into(),
+                reason: "invalid authority after IPv6 literal".into(),
+            });
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "must include a non-empty host".into(),
+        });
+    }
+    if let Some(port_str) = port_opt
+        && !port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "invalid port in URL authority".into(),
+        });
+    }
+    if is_http && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: "plaintext http:// is only allowed for loopback hosts; use https://".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_matrix_id(raw: &str, sigil: char, field: &str) -> Result<(), ConfigError> {
+    let valid = raw.starts_with(sigil)
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        && raw[sigil.len_utf8()..]
+            .split_once(':')
+            .is_some_and(|(local, server)| !local.is_empty() && !server.is_empty());
+    if !valid {
+        return Err(ConfigError::Validation {
+            field: field.into(),
+            reason: format!("must be a valid Matrix identifier starting with `{sigil}`"),
+        });
+    }
+    Ok(())
 }
 
 fn validate_socket_addr(raw: &str, field: &str) -> Result<(), ConfigError> {
@@ -827,5 +1026,65 @@ shared_token = "${PAW_NODE_TOKEN}"
                 "expected validation failure for:\n{bad}"
             );
         }
+    }
+
+    #[test]
+    fn discord_and_matrix_channel_configs_validate_and_collect_secrets() {
+        let valid = r#"
+[channels.discord]
+enabled = true
+bot_token = "${PAW_DISCORD_TOKEN}"
+owner_user_id = "123456789012345678"
+channel_id = "987654321098765432"
+
+[channels.matrix]
+enabled = true
+homeserver_url = "https://matrix.example.org"
+access_token = "${PAW_MATRIX_TOKEN}"
+owner_user_id = "@owner:example.org"
+room_id = "!pawroom:example.org"
+"#;
+        let cfg = PawConfig::parse_and_resolve(valid, |k| match k {
+            "PAW_DISCORD_TOKEN" => Some("discord-bot-secret-token-xyz".into()),
+            "PAW_MATRIX_TOKEN" => Some("syt_matrix_access_secret_xyz".into()),
+            _ => None,
+        })
+        .expect("valid discord + matrix");
+        let secrets = cfg.collect_secrets();
+        assert!(secrets.contains(&"discord-bot-secret-token-xyz".to_owned()));
+        assert!(secrets.contains(&"syt_matrix_access_secret_xyz".to_owned()));
+
+        for bad in [
+            "[channels.discord]\nenabled = true\nbot_token = \"tok\"\nowner_user_id = \"not-a-snowflake\"\nchannel_id = \"12345\"\n",
+            "[channels.discord]\nenabled = true\nbot_token = \"tok en\"\nowner_user_id = \"12345\"\nchannel_id = \"12345\"\n",
+            "[channels.discord]\nenabled = true\nbot_token = \"tok\"\nowner_user_id = \"12345\"\nchannel_id = \"12345\"\napi_base = \"ftp://discord.com\"\n",
+            "[channels.discord]\nenabled = true\nbot_token = \"tok\"\nowner_user_id = \"12345\"\nchannel_id = \"12345\"\napi_base = \"https://user:pass@discord.com/api\"\n",
+            "[channels.discord]\nenabled = true\nbot_token = \"tok\"\nowner_user_id = \"12345\"\nchannel_id = \"12345\"\napi_base = \"https://discord.com/api?x=1\"\n",
+            "[channels.discord]\nenabled = true\nbot_token = \"tok\"\nowner_user_id = \"12345\"\nchannel_id = \"12345\"\napi_base = \"https://discord.com/api#frag\"\n",
+            "[channels.discord]\nenabled = true\nbot_token = \"tok\"\nowner_user_id = \"12345\"\nchannel_id = \"12345\"\napi_base = \"https://:8080\"\n",
+            "[channels.discord]\nenabled = true\nbot_token = \"tok\"\nowner_user_id = \"12345\"\nchannel_id = \"12345\"\napi_base = \"http://remote.example.org/api\"\n",
+            "[channels.matrix]\nenabled = true\nhomeserver_url = \"https://m.example\"\naccess_token = \"tok\"\nowner_user_id = \"owner:example\"\nroom_id = \"!r:example\"\n",
+            "[channels.matrix]\nenabled = true\nhomeserver_url = \"https://m.example\"\naccess_token = \"tok\"\nowner_user_id = \"@owner:example\"\nroom_id = \"#alias:example\"\n",
+            "[channels.matrix]\nenabled = true\nhomeserver_url = \"http://matrix.example.org\"\naccess_token = \"tok\"\nowner_user_id = \"@owner:example\"\nroom_id = \"!r:example\"\n",
+        ] {
+            assert!(
+                matches!(
+                    PawConfig::parse_and_resolve(bad, |_| None).unwrap_err(),
+                    ConfigError::Validation { .. }
+                ),
+                "expected validation failure for:\n{bad}"
+            );
+        }
+
+        // Loopback http:// is permitted for local testing/proxies.
+        let loopback = r#"
+[channels.discord]
+enabled = true
+bot_token = "tok"
+owner_user_id = "12345"
+channel_id = "67890"
+api_base = "http://127.0.0.1:8080/api/v10"
+"#;
+        assert!(PawConfig::parse_and_resolve(loopback, |_| None).is_ok());
     }
 }
