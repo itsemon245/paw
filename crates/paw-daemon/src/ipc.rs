@@ -246,6 +246,7 @@ mod tests {
             runtime,
             hub: Arc::new(ChannelHub::new()),
             builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
             redactor: Redactor::default(),
         });
         let server_handle = tokio::spawn(run_ipc_loop(listener, ctx));
@@ -293,6 +294,7 @@ mod tests {
             runtime,
             hub: Arc::new(ChannelHub::new()),
             builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
             redactor: Redactor::default(),
         });
         let server_handle = tokio::spawn(run_ipc_loop(listener, ctx));

@@ -37,8 +37,9 @@ Do not silently reverse or bypass these without explicit owner approval:
 | `paw-plugins` | Native plugin registry + out-of-process MCP client host | Core plugin host |
 | `paw-runtime` | Event bus, cron scheduler, fast-path router, job state machine | Orchestration core |
 | `paw-channels` | `UiSurface` trait, `ChannelHub`, Telegram adapter | Interaction surface layer |
-| `paw-daemon` | `pawd` binary, redacted logging, `--self-check` | Never hard-depends on `plugins/*` |
+| `paw-daemon` | `pawd` binary, redacted logging, Gateway API, `--self-check` | Never hard-depends on `plugins/*` |
 | `paw-cli` | `paw` CLI control surface | Only crate permitted to print to stdout |
+| `paw-node` | `paw-node` remote capability node client (24/7 Core + Desktop split) | Depends only on `paw-core` |
 | `paw-harness` | **[PROTECTED]** Architectural fitness, suppression lockdown, drift checks | Test-only verification crate |
 
 ### Decoupled Reference Plugins (`plugins/`)

@@ -1,16 +1,18 @@
 pub mod config;
 pub mod hash;
 pub mod ipc;
+pub mod node;
 pub mod plugin;
 pub mod redact;
 pub mod types;
 
 pub use config::{
-    BrainBackendConfig, BrainsConfig, ConfigError, McpPluginConfig, PawConfig, PluginsConfig,
-    PolicyConfig,
+    BrainBackendConfig, BrainsConfig, ConfigError, GatewayConfig, McpPluginConfig, NodesConfig,
+    PawConfig, PluginsConfig, PolicyConfig,
 };
 pub use hash::canonical_args_hash;
 pub use ipc::{DaemonStatus, IpcRequest, IpcResponse, MemoryHitSummary, expand_tilde};
+pub use node::{MAX_NODE_FRAME_BYTES, NodeFrame, NodeInfo, NodeNameError, validate_node_name};
 pub use plugin::{
     ConflictResolutionRequest, ConflictResolver, NativePlugin, NoopProgressSink, PluginCronSpec,
     PluginError, ProgressSink, SeenItemStore, Tool,

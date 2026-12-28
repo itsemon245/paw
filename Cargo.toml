@@ -10,6 +10,7 @@ members = [
     "crates/paw-channels",
     "crates/paw-daemon",
     "crates/paw-cli",
+    "crates/paw-node",
     "crates/paw-harness",
     "plugins/briefing",
     "plugins/slack",
@@ -51,6 +52,7 @@ paw-llm = { path = "crates/paw-llm" }
 paw-plugins = { path = "crates/paw-plugins" }
 paw-runtime = { path = "crates/paw-runtime" }
 paw-channels = { path = "crates/paw-channels" }
+paw-node = { path = "crates/paw-node" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -15,6 +15,7 @@ pub struct DaemonContext {
     pub runtime: Arc<Runtime>,
     pub hub: Arc<ChannelHub>,
     pub builtins: Arc<BuiltinHandles>,
+    pub nodes: Arc<crate::nodes::NodeRegistry>,
     pub redactor: Redactor,
 }
 
@@ -125,8 +126,14 @@ impl DaemonContext {
         Ok(job)
     }
 
+    async fn build_job_runner(&self) -> paw_runtime::JobRunner {
+        let mut runner = self.runtime.job_runner();
+        runner.register_tools(self.nodes.remote_tools().await);
+        runner
+    }
+
     async fn drive_job(&self, job_id: Uuid, profile: &str, prompt: &str) {
-        let runner = self.runtime.job_runner();
+        let runner = self.build_job_runner().await;
         match runner.run_job(job_id, profile, prompt, Utc::now()).await {
             Ok(outcome) => self.broadcast_outcome(outcome).await,
             Err(err) => {
@@ -166,7 +173,7 @@ impl DaemonContext {
                     tool = %grant.tool_name,
                     "owner approved tool call; resuming job"
                 );
-                let runner = self.runtime.job_runner();
+                let runner = self.build_job_runner().await;
                 match runner.resume_approval(grant.id, Utc::now()).await {
                     Ok(outcome) => {
                         let summary = summarize_outcome(&outcome);
@@ -854,6 +861,7 @@ mod tests {
             runtime: Arc::new(runtime),
             hub: Arc::new(hub),
             builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
             redactor: Redactor::default(),
         });
         (ctx, events)
@@ -1019,6 +1027,7 @@ mod tests {
             runtime: Arc::new(rt),
             hub: Arc::new(ChannelHub::new()),
             builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
             redactor: Redactor::default(),
         });
 
@@ -1077,6 +1086,7 @@ watched_channels = ["C_ENG"]
                 runtime: Arc::new(rt),
                 hub: Arc::new(test_hub),
                 builtins: Arc::new(handles),
+                nodes: Arc::new(crate::nodes::NodeRegistry::new()),
                 redactor: Redactor::default(),
             });
 
@@ -1121,6 +1131,7 @@ watched_channels = ["C_ENG"]
             runtime: Arc::new(rt),
             hub: Arc::new(ChannelHub::new()),
             builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
             redactor: Redactor::default(),
         });
 

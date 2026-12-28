@@ -231,6 +231,7 @@ paw/
 │   ├── paw-channels/              # [Done] UiSurface trait, ChannelHub, command parser, Telegram Bot adapter
 │   ├── paw-daemon/                # [Done] `pawd` binary, redacted tracing, `0600` Unix IPC, Telegram polling, `--self-check`
 │   ├── paw-cli/                   # [Done] `paw` CLI (`status`, `jobs`, `logs`, `approve`, `reject`, `cancel`, `run`, `memory`)
+│   ├── paw-node/                  # [Done] `paw-node` remote capability node client (24/7 Core + Desktop split)
 │   └── paw-harness/               # [Done][PROTECTED] Suppression lockdown, crate boundaries, anti-drift tests
 ├── plugins/                       # [Done] Built-in reference plugins (decoupled from core; paw-core only)
 │   ├── briefing/                  # Scheduled RSS/Atom/HN/GitHub feed fetcher + personalized digest
