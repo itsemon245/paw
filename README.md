@@ -9,12 +9,18 @@ Once the core runtime and guardrails are live, `paw` itself will be used to help
 
 ## Quickstart
 
+**Option 1 — Prebuilt Linux binaries (fastest, SHA-256 verified):**
 ```bash
-make install          # builds & installs `paw`, `pawd`, `paw-node` into ~/.local/bin
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/itsemon245/paw/main/install.sh | sh
 paw init              # guided setup: detects agy/claude, generates 0600 tokens, writes ~/.config/paw/
 paw start             # starts pawd in the background (or via systemd --user if enabled)
 paw doctor            # single-command health check (config, brains, daemon IPC, gateway, storage)
-paw status            # inspect running daemon status
+```
+
+**Option 2 — Build from source:**
+```bash
+make install          # builds & installs `paw`, `pawd`, `paw-node` into ~/.local/bin
+paw init && paw start && paw doctor
 ```
 
 ## Current Status

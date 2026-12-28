@@ -399,4 +399,138 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    fn build_fake_release_mirror(tmp: &Path, version: &str) -> (PathBuf, PathBuf, String) {
+        let mirror = tmp.join("mirror");
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x86_64-unknown-linux-gnu",
+            "aarch64" => "aarch64-unknown-linux-gnu",
+            other => panic!("unexpected test arch: {other}"),
+        };
+        let stage_name = format!("paw-{version}-{arch}");
+        let stage = tmp.join(&stage_name);
+        fs::create_dir_all(&stage).expect("mkdir stage");
+        fs::create_dir_all(&mirror).expect("mkdir mirror");
+        for bin in ["paw", "pawd", "paw-node"] {
+            write_exec(&stage.join(bin), &format!("#!/bin/sh\necho {bin}-ok\n"));
+        }
+
+        let archive_name = format!("{stage_name}.tar.gz");
+        let archive_path = mirror.join(&archive_name);
+        let tar_ok = Command::new("tar")
+            .args(["-C", tmp.to_str().expect("tmp"), "-czf"])
+            .arg(&archive_path)
+            .arg(&stage_name)
+            .status()
+            .expect("tar");
+        assert!(tar_ok.success());
+
+        let sum_out = Command::new("sha256sum")
+            .arg(&archive_path)
+            .output()
+            .expect("sha256sum");
+        assert!(sum_out.status.success());
+        let hash = String::from_utf8_lossy(&sum_out.stdout)
+            .split_whitespace()
+            .next()
+            .expect("hash")
+            .to_owned();
+        let sums_path = mirror.join("SHA256SUMS.txt");
+        fs::write(&sums_path, format!("{hash}  {archive_name}\n")).expect("write sums");
+        (mirror, sums_path, archive_name)
+    }
+
+    #[test]
+    fn install_script_verifies_sha256_installs_atomically_and_rejects_tampering() {
+        let tmp = std::env::temp_dir().join(format!("paw-install-test-{}", Uuid::new_v4()));
+        let dest = tmp.join("bin");
+        let version = "v0.1.0-rc1";
+        let (mirror, sums_path, archive_name) = build_fake_release_mirror(&tmp, version);
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+        let base_url = format!("file://{}", mirror.display());
+
+        let ok = Command::new("sh")
+            .arg(&script)
+            .env("PAW_VERSION", version)
+            .env("PAW_INSTALL_DIR", &dest)
+            .env("PAW_BASE_URL", &base_url)
+            .output()
+            .expect("run install.sh");
+        assert!(
+            ok.status.success(),
+            "install.sh failed: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        for bin in ["paw", "pawd", "paw-node"] {
+            assert!(dest.join(bin).is_file(), "missing installed {bin}");
+        }
+        let ran = Command::new(dest.join("paw")).output().expect("exec paw");
+        assert!(ran.status.success());
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "paw-ok");
+
+        // Re-running over existing binaries succeeds cleanly with zero leftover `.tmp.*` files.
+        let overwrite = Command::new("sh")
+            .arg(&script)
+            .env("PAW_VERSION", version)
+            .env("PAW_INSTALL_DIR", &dest)
+            .env("PAW_BASE_URL", &base_url)
+            .output()
+            .expect("rerun install.sh");
+        assert!(overwrite.status.success());
+        for entry in fs::read_dir(&dest).expect("readdir dest") {
+            let name = entry.expect("entry").file_name();
+            assert!(
+                !name.to_string_lossy().contains(".tmp."),
+                "leftover temp file in dest: {}",
+                name.to_string_lossy()
+            );
+        }
+
+        // Tampered checksum must fail loudly with SHA-256 mismatch.
+        fs::write(
+            &sums_path,
+            format!(
+                "0000000000000000000000000000000000000000000000000000000000000000  {archive_name}\n"
+            ),
+        )
+        .expect("tamper sums");
+        let bad_dest = tmp.join("bad-bin");
+        let bad = Command::new("sh")
+            .arg(&script)
+            .env("PAW_VERSION", version)
+            .env("PAW_INSTALL_DIR", &bad_dest)
+            .env("PAW_BASE_URL", &base_url)
+            .output()
+            .expect("run tampered install.sh");
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("SHA-256 mismatch"));
+        assert!(!bad_dest.join("paw").exists());
+
+        // Path-traversal / malformed versions and repos must be rejected explicitly.
+        for bad_version in ["../evil", "v", "v..", "v1..2"] {
+            let out = Command::new("sh")
+                .arg(&script)
+                .env("PAW_VERSION", bad_version)
+                .env("PAW_INSTALL_DIR", &bad_dest)
+                .env("PAW_BASE_URL", &base_url)
+                .output()
+                .expect("run bad version");
+            assert!(!out.status.success(), "expected failure for {bad_version}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("PAW_VERSION"));
+        }
+
+        let bad_repo = Command::new("sh")
+            .arg(&script)
+            .env("PAW_REPO", "owner/repo?x=1")
+            .env("PAW_VERSION", version)
+            .env("PAW_INSTALL_DIR", &bad_dest)
+            .env("PAW_BASE_URL", &base_url)
+            .output()
+            .expect("run bad repo");
+        assert!(!bad_repo.status.success());
+        assert!(String::from_utf8_lossy(&bad_repo.stderr).contains("PAW_REPO"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
