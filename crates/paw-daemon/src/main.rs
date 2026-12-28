@@ -32,26 +32,55 @@ use crate::systemd::SdNotifier;
     about = "paw 24/7 personal autonomous agent daemon"
 )]
 struct Cli {
-    /// Path to TOML configuration file. Uses built-in defaults if omitted.
+    /// Path to TOML configuration file. Defaults to `~/.config/paw/config.toml` if present,
+    /// otherwise uses built-in defaults.
     #[arg(short, long, env = "PAW_CONFIG")]
     config: Option<PathBuf>,
+
+    /// Optional `KEY=VALUE` environment file for `${ENV_VAR}` secret expansion.
+    /// Defaults to `pawd.env` alongside the config file if present.
+    #[arg(long, env = "PAW_ENV_FILE")]
+    env_file: Option<PathBuf>,
 
     /// Validate config, policy kernel, SQLite migrations, and runtime wiring, then exit cleanly.
     #[arg(long)]
     self_check: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn load_daemon_config(cli: &Cli) -> Result<PawConfig> {
+    let resolved_config = if let Some(path) = &cli.config {
+        Some(path.clone())
+    } else {
+        let default_path = PathBuf::from(expand_tilde(paw_core::DEFAULT_CONFIG_PATH));
+        default_path.exists().then_some(default_path)
+    };
 
-    let config = if let Some(path) = &cli.config {
-        PawConfig::load_from_path(path)?
+    if let Some(path) = resolved_config {
+        let env_path = if let Some(explicit) = &cli.env_file {
+            if !explicit.exists() {
+                anyhow::bail!("specified env file does not exist: {}", explicit.display());
+            }
+            Some(explicit.clone())
+        } else {
+            path.parent()
+                .map(|dir| dir.join("pawd.env"))
+                .filter(|p| p.exists())
+        };
+        Ok(PawConfig::load_from_path_with_env(
+            &path,
+            env_path.as_deref(),
+        )?)
     } else {
         let cfg = PawConfig::default();
         cfg.validate()?;
-        cfg
-    };
+        Ok(cfg)
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = load_daemon_config(&cli)?;
 
     let redactor = Redactor::new(config.collect_secrets());
     logging::init(
@@ -301,6 +330,10 @@ async fn serve_daemon(config: PawConfig, state_dir: PathBuf, redactor: Redactor)
     });
 
     let listener = ipc::bind_socket(&socket_path)?;
+    let pid_path = socket_path.with_file_name("pawd.pid");
+    if let Err(err) = write_pid_file(&pid_path) {
+        warn!(error = %err, pid_file = %pid_path.display(), "failed writing pawd pid file");
+    }
     let shutdown = ShutdownSignal::install();
     let bg_tasks = spawn_background_tasks(&ctx, surfaces, gateway_cfg, nodes_cfg).await?;
 
@@ -344,6 +377,75 @@ async fn serve_daemon(config: PawConfig, state_dir: PathBuf, redactor: Redactor)
     {
         warn!(error = %err, "failed removing unix socket on shutdown");
     }
+    if pid_path.exists()
+        && let Err(err) = std::fs::remove_file(&pid_path)
+    {
+        warn!(error = %err, "failed removing pid file on shutdown");
+    }
 
     Ok(())
+}
+
+fn write_pid_file(pid_path: &std::path::Path) -> Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Ok(meta) = std::fs::symlink_metadata(pid_path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("refusing to write pid file through symlink");
+    }
+    let parent = pid_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let tmp_path = parent.join(format!(".pawd.pid.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = writeln!(file, "{}", std::process::id()).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp_path, pid_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_pid_file_creates_0600_atomically_and_rejects_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("pawd-pid-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let pid_path = tmp.join("pawd.pid");
+        write_pid_file(&pid_path).expect("write pid");
+
+        let raw = std::fs::read_to_string(&pid_path).expect("read pid");
+        assert_eq!(raw.trim(), std::process::id().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&pid_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let link = tmp.join("link.pid");
+            std::os::unix::fs::symlink(&pid_path, &link).expect("symlink");
+            assert!(write_pid_file(&link).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

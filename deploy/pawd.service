@@ -31,6 +31,7 @@ Type=notify
 ExecStart=%h/.local/bin/pawd --config %h/.config/paw/config.toml
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-%h/.config/paw/env
+EnvironmentFile=-%h/.config/paw/pawd.env
 WorkingDirectory=%h/.local/state/paw
 Restart=on-failure
 RestartSec=5
