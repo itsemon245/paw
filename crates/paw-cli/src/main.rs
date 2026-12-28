@@ -53,6 +53,23 @@ enum Command {
         #[arg(short, long)]
         profile: Option<String>,
     },
+    /// Search hybrid memory or trigger memory consolidation.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryAction {
+    /// Hybrid FTS5 + vector search over semantic and episodic memory.
+    Search {
+        query: String,
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Run a memory consolidation ("sleep pass") and sync Markdown projections.
+    Consolidate,
 }
 
 fn main() -> Result<()> {
@@ -68,6 +85,12 @@ fn main() -> Result<()> {
         Command::Reject { id, reason } => IpcRequest::Reject { id, reason },
         Command::Cancel { job_id } => IpcRequest::CancelJob { job_id },
         Command::Run { prompt, profile } => IpcRequest::RunPrompt { prompt, profile },
+        Command::Memory {
+            action: MemoryAction::Search { query, limit },
+        } => IpcRequest::MemorySearch { query, limit },
+        Command::Memory {
+            action: MemoryAction::Consolidate,
+        } => IpcRequest::ConsolidateMemory,
     };
 
     let socket_path = PathBuf::from(expand_tilde(&cli.socket));
@@ -135,6 +158,18 @@ fn print_response(response: &IpcResponse) -> Result<()> {
                 );
             }
         }
+        IpcResponse::MemoryHits { hits } => {
+            if hits.is_empty() {
+                println!("no matching memory facts");
+                return Ok(());
+            }
+            for hit in hits {
+                println!(
+                    "[{}:{}] ({:.4}) {}",
+                    hit.scope, hit.key, hit.score, hit.content
+                );
+            }
+        }
         IpcResponse::Ack { message } => println!("{message}"),
         IpcResponse::JobSubmitted { job } => {
             println!("queued job {} ({})", job.id, job.title);
@@ -147,6 +182,7 @@ fn print_response(response: &IpcResponse) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paw_core::MemoryHitSummary;
 
     #[test]
     fn ipc_error_response_returns_err_for_nonzero_exit() {
@@ -155,5 +191,35 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("daemon unhealthy"));
+    }
+
+    #[test]
+    fn parses_memory_subcommands_and_prints_memory_hits() {
+        let search_cli = Cli::try_parse_from(["paw", "memory", "search", "rust", "--limit", "5"])
+            .expect("parse search");
+        assert!(matches!(
+            search_cli.command,
+            Command::Memory {
+                action: MemoryAction::Search { ref query, limit: 5 }
+            } if query == "rust"
+        ));
+
+        let cons_cli = Cli::try_parse_from(["paw", "memory", "consolidate"]).expect("parse cons");
+        assert!(matches!(
+            cons_cli.command,
+            Command::Memory {
+                action: MemoryAction::Consolidate
+            }
+        ));
+
+        print_response(&IpcResponse::MemoryHits {
+            hits: vec![MemoryHitSummary {
+                scope: "interests".into(),
+                key: "focus".into(),
+                content: "Rust systems".into(),
+                score: 0.032,
+            }],
+        })
+        .expect("print hits");
     }
 }

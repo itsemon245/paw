@@ -29,6 +29,11 @@ pub enum IpcRequest {
         prompt: String,
         profile: Option<String>,
     },
+    MemorySearch {
+        query: String,
+        limit: usize,
+    },
+    ConsolidateMemory,
 }
 
 /// Snapshot returned by `IpcRequest::Status`.
@@ -41,6 +46,15 @@ pub struct DaemonStatus {
     pub configured_profiles: Vec<String>,
 }
 
+/// Summary of one hybrid memory recall match returned over IPC/Gateway.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryHitSummary {
+    pub scope: String,
+    pub key: String,
+    pub content: String,
+    pub score: f32,
+}
+
 /// Local Unix-socket response returned by `pawd` to `paw` CLI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -48,6 +62,7 @@ pub enum IpcResponse {
     Status(DaemonStatus),
     Jobs { jobs: Vec<Job> },
     JobLogs { job: Job, steps: Vec<JobStep> },
+    MemoryHits { hits: Vec<MemoryHitSummary> },
     Ack { message: String },
     JobSubmitted { job: Job },
     Error { message: String },

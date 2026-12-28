@@ -38,6 +38,9 @@ impl InterestProfile {
     }
 
     /// Parse Markdown headings and bullet items into high-priority, regular, and muted keywords.
+    ///
+    /// Ignores `<!-- paw:managed:start -->`..`<!-- paw:managed:end -->` memory projection blocks
+    /// so exported semantic facts never collide with `## Muted` or keyword lists.
     pub fn parse_markdown(markdown: &str) -> Self {
         #[derive(Clone, Copy)]
         enum Section {
@@ -48,10 +51,19 @@ impl InterestProfile {
 
         let mut section = Section::Topics;
         let mut profile = Self::default();
+        let mut in_managed_block = false;
 
         for raw_line in markdown.lines() {
             let line = raw_line.trim();
-            if line.is_empty() {
+            if line.contains("<!-- paw:managed:start -->") {
+                in_managed_block = true;
+                continue;
+            }
+            if line.contains("<!-- paw:managed:end -->") {
+                in_managed_block = false;
+                continue;
+            }
+            if in_managed_block || line.is_empty() {
                 continue;
             }
             if let Some(heading) = line.strip_prefix('#') {
@@ -154,5 +166,19 @@ impl InterestProfile {
         });
         ranked.truncate(max_items);
         ranked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_markdown_ignores_paw_managed_projection_block_after_muted_section() {
+        let md = "# Interests\n\n## High Priority\n- rust, wayland\n\n## Muted\n- crypto\n\n<!-- paw:managed:start -->\n- **topics**: rust, wayland\n- **editor**: neovim\n<!-- paw:managed:end -->\n";
+        let profile = InterestProfile::parse_markdown(md);
+        assert_eq!(profile.high_priority, vec!["rust", "wayland"]);
+        assert_eq!(profile.muted, vec!["crypto"]);
+        assert_eq!(profile.topics, Vec::<String>::new());
     }
 }

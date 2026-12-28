@@ -283,6 +283,103 @@ fn extract_target_paths(args: &Value) -> Vec<String> {
     paths
 }
 
+#[derive(Debug, Serialize)]
+struct OpenAiEmbedRequest<'a> {
+    model: &'a str,
+    input: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiEmbedResponse {
+    data: Vec<OpenAiEmbedDatum>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiEmbedDatum {
+    embedding: Vec<f32>,
+}
+
+impl OpenAiCompatBackend {
+    /// Fetch a dense embedding vector from an OpenAI-compatible `/v1/embeddings` endpoint.
+    pub async fn embed(&self, input: &str) -> Result<Vec<f32>, BrainError> {
+        let url = format!("{}/embeddings", self.base_url);
+        let body = OpenAiEmbedRequest {
+            model: &self.model,
+            input,
+        };
+        let mut req = self.client.post(&url).timeout(self.timeout).json(&body);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.map_err(|err| {
+            if err.is_timeout() {
+                BrainError::Timeout {
+                    backend: self.name.clone(),
+                    timeout_secs: self.timeout.as_secs(),
+                }
+            } else {
+                BrainError::Unavailable {
+                    backend: self.name.clone(),
+                    detail: format!("HTTP embedding transport error: {err}"),
+                }
+            }
+        })?;
+        let status = resp.status();
+        let raw_text = resp.text().await.map_err(|err| BrainError::Unavailable {
+            backend: self.name.clone(),
+            detail: format!("failed reading HTTP embedding response body: {err}"),
+        })?;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(BrainError::RateLimited {
+                backend: self.name.clone(),
+                detail: "HTTP 429 rate limited".into(),
+            });
+        }
+        if status == StatusCode::PAYMENT_REQUIRED {
+            return Err(BrainError::QuotaExceeded {
+                backend: self.name.clone(),
+                detail: "HTTP 402 quota exceeded".into(),
+            });
+        }
+        if status.is_client_error() {
+            return Err(BrainError::InvalidRequest {
+                backend: self.name.clone(),
+                detail: format!("HTTP {status}"),
+            });
+        }
+        if !status.is_success() {
+            return Err(BrainError::Unavailable {
+                backend: self.name.clone(),
+                detail: format!("HTTP {status}"),
+            });
+        }
+        parse_embeddings_response(&self.name, &raw_text)
+    }
+}
+
+fn parse_embeddings_response(backend_name: &str, raw: &str) -> Result<Vec<f32>, BrainError> {
+    let parsed: OpenAiEmbedResponse =
+        serde_json::from_str(raw).map_err(|err| BrainError::Unavailable {
+            backend: backend_name.to_owned(),
+            detail: format!("invalid OpenAI-compat embeddings JSON: {err}"),
+        })?;
+    let first = parsed
+        .data
+        .into_iter()
+        .next()
+        .ok_or_else(|| BrainError::Unavailable {
+            backend: backend_name.to_owned(),
+            detail: "embeddings response contained zero items".into(),
+        })?;
+    if first.embedding.is_empty() {
+        return Err(BrainError::Unavailable {
+            backend: backend_name.to_owned(),
+            detail: "embeddings vector was empty".into(),
+        });
+    }
+    Ok(first.embedding)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +410,12 @@ mod tests {
             resp.tool_calls[0].target_paths,
             vec!["crates/paw-policy/src/lib.rs"]
         );
+    }
+
+    #[test]
+    fn parses_openai_embeddings_response() {
+        let raw = r#"{"data":[{"embedding":[0.25,-0.5,0.75]}]}"#;
+        let vec = parse_embeddings_response("embed-local", raw).expect("parse embed");
+        assert_eq!(vec, vec![0.25_f32, -0.5_f32, 0.75_f32]);
     }
 }

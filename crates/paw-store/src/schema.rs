@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::StoreError;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_V1: &str = r"
 CREATE TABLE IF NOT EXISTS events (
@@ -127,6 +127,25 @@ CREATE TABLE IF NOT EXISTS job_steering (
 CREATE INDEX IF NOT EXISTS idx_job_steering_job ON job_steering(job_id, created_at ASC);
 ";
 
+const MIGRATION_V3: &str = r"
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    fact_id TEXT PRIMARY KEY REFERENCES memory_facts(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    vector_blob BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_model_dims ON memory_embeddings(model, dims);
+
+CREATE TABLE IF NOT EXISTS daily_summaries (
+    day TEXT PRIMARY KEY,
+    summary TEXT NOT NULL,
+    jobs_consolidated INTEGER NOT NULL DEFAULT 0,
+    facts_extracted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+";
+
 pub fn apply_migrations(conn: &mut Connection) -> Result<i64, StoreError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -156,6 +175,16 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<i64, StoreError> {
         tx.execute_batch(MIGRATION_V2)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (2, datetime('now'))",
+            [],
+        )?;
+        tx.commit()?;
+    }
+
+    if current < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_V3)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (3, datetime('now'))",
             [],
         )?;
         tx.commit()?;

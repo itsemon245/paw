@@ -90,9 +90,9 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 
 - [ ] Register this repository in `allowed_repos` with `protected` path rules enabled
 - [ ] Complete first end-to-end self-improvement PR authored by the agent in an isolated worktree (passes `fmt` + `clippy` + `test`, merged by human)
-- [ ] Add `sqlite-vec` vector indexing + hybrid FTS5/vector memory retrieval
-- [ ] Add human-editable Markdown memory projections (`profile.md`, `interests.md`, `projects/*.md`, `people.md`)
-- [ ] Implement nightly memory consolidation job ("sleep pass")
+- [x] Add vector indexing + hybrid FTS5/vector memory retrieval (SQLite `memory_embeddings` + RRF fusion + local/HTTP embeddings)
+- [x] Add human-editable Markdown memory projections (`profile.md`, `interests.md`, `projects/*.md`, `people.md`)
+- [x] Implement nightly memory consolidation job ("sleep pass")
 - [ ] Add `paw-node` remote node protocol (authenticated RPC over Tailscale/WireGuard) for 24/7 Core + Desktop split
 - [ ] Expose authenticated `pawd` Gateway API (HTTP + WebSocket) and build **dedicated Android companion app** (push notifications, fluent approval UX, live job dashboard, mobile voice)
 - [ ] Add additional chat channel adapters (e.g., Matrix, Discord, Slack DM) plugged into `ChannelHub`

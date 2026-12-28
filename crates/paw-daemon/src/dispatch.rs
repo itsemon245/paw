@@ -487,6 +487,24 @@ impl DaemonContext {
         }
         markdown
     }
+
+    /// Run a memory consolidation ("sleep pass") against `<state_dir>/memory`.
+    pub async fn consolidate_memory(
+        &self,
+        lookback_hours: i64,
+    ) -> anyhow::Result<paw_runtime::ConsolidationReport> {
+        let memory_dir = std::path::PathBuf::from(paw_core::expand_tilde(
+            &self.runtime.config.daemon.state_dir,
+        ))
+        .join("memory");
+        Ok(paw_runtime::run_memory_consolidation(
+            &self.runtime.store,
+            &memory_dir,
+            lookback_hours,
+            Utc::now(),
+        )
+        .await?)
+    }
 }
 
 fn summarize_outcome(outcome: &JobRunOutcome) -> String {
@@ -551,12 +569,21 @@ pub async fn run_cron_loop(ctx: Arc<DaemonContext>) {
     }
 }
 
-/// Event bus consumer routing cron briefings and `ExternalUntrusted` Slack events.
+/// Event bus consumer routing cron briefings, nightly memory consolidation, and Slack events.
 pub async fn run_event_loop(ctx: Arc<DaemonContext>) {
     let mut rx = ctx.runtime.bus.subscribe();
     loop {
         match rx.recv().await {
-            Ok(event) => handle_bus_event(&ctx, &event).await,
+            Ok(event) => {
+                if event.kind == paw_runtime::MEMORY_CONSOLIDATE_EVENT {
+                    let c = Arc::clone(&ctx);
+                    tokio::spawn(async move {
+                        handle_bus_event(&c, &event).await;
+                    });
+                } else {
+                    handle_bus_event(&ctx, &event).await;
+                }
+            }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                 warn!(skipped, "daemon event loop lagged behind event bus");
             }
@@ -569,6 +596,35 @@ async fn handle_bus_event(ctx: &Arc<DaemonContext>, event: &paw_core::Event) {
     if event.kind == "briefing.run" {
         let digest = ctx.run_briefing_now(TrustLevel::SystemInternal).await;
         ctx.hub.notify_all("Briefing", &digest).await;
+        return;
+    }
+
+    if event.kind == paw_runtime::MEMORY_CONSOLIDATE_EVENT {
+        if event.trust == TrustLevel::ExternalUntrusted {
+            warn!(
+                source = %event.source,
+                "ignoring untrusted memory.consolidate event"
+            );
+            return;
+        }
+        let lookback = event
+            .payload
+            .get("lookback_hours")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(24);
+        match ctx.consolidate_memory(lookback).await {
+            Ok(report) => {
+                info!(
+                    day = %report.day,
+                    jobs = report.jobs_consolidated,
+                    facts = report.facts_extracted,
+                    "completed nightly memory consolidation"
+                );
+            }
+            Err(err) => {
+                warn!(error = %err, "nightly memory consolidation failed");
+            }
+        }
         return;
     }
 
@@ -1052,5 +1108,54 @@ watched_channels = ["C_ENG"]
         }
 
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn memory_consolidate_event_rejects_external_untrusted_and_runs_for_system_internal() {
+        let tmp = std::env::temp_dir().join(format!("paw-bus-cons-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let mut cfg = PawConfig::default();
+        cfg.daemon.state_dir = tmp.to_string_lossy().into_owned();
+        let rt = Runtime::new_in_memory(cfg, Redactor::default()).expect("rt");
+        let ctx = Arc::new(DaemonContext {
+            runtime: Arc::new(rt),
+            hub: Arc::new(ChannelHub::new()),
+            builtins: Arc::new(BuiltinHandles::default()),
+            redactor: Redactor::default(),
+        });
+
+        let untrusted = paw_core::Event::new(
+            "slack.socket_mode",
+            paw_runtime::MEMORY_CONSOLIDATE_EVENT,
+            TrustLevel::ExternalUntrusted,
+            json!({ "lookback_hours": 24 }),
+        );
+        handle_bus_event(&ctx, &untrusted).await;
+        let facts_before = ctx
+            .runtime
+            .store
+            .lock()
+            .await
+            .list_memory_facts(Some("episodic"))
+            .expect("list before");
+        assert_eq!(facts_before.len(), 0);
+
+        let internal = paw_core::Event::new(
+            "cron.memory",
+            paw_runtime::MEMORY_CONSOLIDATE_EVENT,
+            TrustLevel::SystemInternal,
+            json!({ "lookback_hours": 24 }),
+        );
+        handle_bus_event(&ctx, &internal).await;
+        let facts_after = ctx
+            .runtime
+            .store
+            .lock()
+            .await
+            .list_memory_facts(Some("episodic"))
+            .expect("list after");
+        assert_eq!(facts_after.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

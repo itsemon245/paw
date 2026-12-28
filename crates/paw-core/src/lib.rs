@@ -10,7 +10,7 @@ pub use config::{
     PolicyConfig,
 };
 pub use hash::canonical_args_hash;
-pub use ipc::{DaemonStatus, IpcRequest, IpcResponse, expand_tilde};
+pub use ipc::{DaemonStatus, IpcRequest, IpcResponse, MemoryHitSummary, expand_tilde};
 pub use plugin::{
     ConflictResolutionRequest, ConflictResolver, NativePlugin, NoopProgressSink, PluginCronSpec,
     PluginError, ProgressSink, SeenItemStore, Tool,

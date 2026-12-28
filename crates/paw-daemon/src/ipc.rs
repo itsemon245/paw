@@ -147,6 +147,47 @@ async fn dispatch_request(request: IpcRequest, ctx: &Arc<DaemonContext>) -> IpcR
                 message: err.to_string(),
             },
         },
+        IpcRequest::MemorySearch { query, limit } => handle_memory_search(&query, limit, ctx).await,
+        IpcRequest::ConsolidateMemory => handle_consolidate_memory(ctx).await,
+    }
+}
+
+async fn handle_memory_search(query: &str, limit: usize, ctx: &Arc<DaemonContext>) -> IpcResponse {
+    let res = ctx
+        .runtime
+        .store
+        .lock()
+        .await
+        .search_memory_hybrid(query, None, limit.min(100));
+    match res {
+        Ok(hits) => IpcResponse::MemoryHits {
+            hits: hits
+                .into_iter()
+                .map(|h| paw_core::MemoryHitSummary {
+                    scope: h.fact.scope,
+                    key: h.fact.key,
+                    content: h.fact.content,
+                    score: h.rrf_score,
+                })
+                .collect(),
+        },
+        Err(err) => IpcResponse::Error {
+            message: err.to_string(),
+        },
+    }
+}
+
+async fn handle_consolidate_memory(ctx: &Arc<DaemonContext>) -> IpcResponse {
+    match ctx.consolidate_memory(24).await {
+        Ok(report) => IpcResponse::Ack {
+            message: format!(
+                "consolidated {} jobs, {} facts for {}",
+                report.jobs_consolidated, report.facts_extracted, report.day
+            ),
+        },
+        Err(err) => IpcResponse::Error {
+            message: err.to_string(),
+        },
     }
 }
 
@@ -229,5 +270,52 @@ mod tests {
 
         server_handle.abort();
         let _ = fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn unix_socket_ipc_handles_memory_consolidate_and_hybrid_search() {
+        let tmp = std::env::temp_dir().join(format!("paw-ipc-mem-{}", Uuid::new_v4()));
+        let mem_dir = tmp.join("memory");
+        fs::create_dir_all(&mem_dir).expect("mkdir memory");
+        fs::write(
+            mem_dir.join("profile.md"),
+            "# Profile\n\n- **language**: Rust systems programming\n",
+        )
+        .expect("write profile");
+
+        let sock_path = tmp.join("pawd.sock");
+        let listener = bind_socket(&sock_path).expect("bind socket");
+
+        let mut cfg = PawConfig::default();
+        cfg.daemon.state_dir = tmp.to_string_lossy().into_owned();
+        let runtime = Arc::new(Runtime::new_in_memory(cfg, Redactor::default()).expect("rt"));
+        let ctx = Arc::new(DaemonContext {
+            runtime,
+            hub: Arc::new(ChannelHub::new()),
+            builtins: Arc::new(BuiltinHandles::default()),
+            redactor: Redactor::default(),
+        });
+        let server_handle = tokio::spawn(run_ipc_loop(listener, ctx));
+        let mut client = UnixStream::connect(&sock_path).await.expect("connect");
+
+        let cons = send_recv(&mut client, &IpcRequest::ConsolidateMemory).await;
+        assert!(
+            matches!(cons, IpcResponse::Ack { ref message } if message.contains("consolidated"))
+        );
+
+        let hits = send_recv(
+            &mut client,
+            &IpcRequest::MemorySearch {
+                query: "Rust systems".into(),
+                limit: usize::MAX,
+            },
+        )
+        .await;
+        assert!(
+            matches!(hits, IpcResponse::MemoryHits { ref hits } if hits.iter().any(|h| h.key == "language"))
+        );
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
