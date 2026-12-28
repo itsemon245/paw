@@ -81,11 +81,13 @@ impl HttpFeedFetcher {
     }
 }
 
+const MAX_FEED_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 #[async_trait]
 impl FeedFetcher for HttpFeedFetcher {
     async fn fetch(&self, feed: &FeedSourceConfig) -> Result<String, PluginError> {
         let url = feed.resolved_url();
-        let resp = self.client.get(&url).send().await.map_err(|err| {
+        let mut resp = self.client.get(&url).send().await.map_err(|err| {
             PluginError::Transport(format!("feed `{}` fetch failed: {err}", feed.name))
         })?;
         if !resp.status().is_success() {
@@ -95,9 +97,27 @@ impl FeedFetcher for HttpFeedFetcher {
                 resp.status()
             )));
         }
-        resp.text().await.map_err(|err| {
+        if let Some(len) = resp.content_length()
+            && len > MAX_FEED_BODY_BYTES as u64
+        {
+            return Err(PluginError::Transport(format!(
+                "feed `{}` Content-Length ({len} bytes) exceeded {MAX_FEED_BODY_BYTES}-byte cap",
+                feed.name
+            )));
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
             PluginError::Transport(format!("feed `{}` body read failed: {err}", feed.name))
-        })
+        })? {
+            if raw.len().saturating_add(chunk.len()) > MAX_FEED_BODY_BYTES {
+                return Err(PluginError::Transport(format!(
+                    "feed `{}` body exceeded {MAX_FEED_BODY_BYTES}-byte cap",
+                    feed.name
+                )));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 }
 

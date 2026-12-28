@@ -365,32 +365,35 @@ impl DaemonContext {
         lines.join("\n")
     }
 
-    async fn cancel_job(&self, job_id: Uuid) -> String {
+    /// Cancel a job in SQLite and broadcast the cancellation card to all active `ChannelHub` surfaces.
+    pub async fn cancel_job_by_id(&self, job_id: Uuid) -> anyhow::Result<bool> {
         let now = Utc::now();
-        let res = {
+        let maybe_job = {
             let store = self.runtime.store.lock().await;
-            match store.update_job_status(job_id, JobStatus::Cancelled, now) {
-                Ok(true) => match store.get_job(job_id) {
-                    Ok(job) => Ok(job),
-                    Err(err) => {
-                        warn!(job_id = %job_id, error = %err, "failed reloading cancelled job");
-                        Ok(None)
-                    }
-                },
-                Ok(false) => Err(format!("Job `{job_id}` not found.")),
-                Err(err) => Err(format!("failed cancelling job `{job_id}`: {err}")),
+            if !store.update_job_status(job_id, JobStatus::Cancelled, now)? {
+                return Ok(false);
+            }
+            match store.get_job(job_id) {
+                Ok(job) => job,
+                Err(err) => {
+                    warn!(job_id = %job_id, error = %err, "failed reloading cancelled job");
+                    None
+                }
             }
         };
-        match res {
-            Ok(maybe_job) => {
-                if let Some(job) = maybe_job {
-                    self.hub
-                        .broadcast_job_card(&job, "cancelled by owner")
-                        .await;
-                }
-                format!("Cancelled job `{job_id}`.")
-            }
-            Err(msg) => msg,
+        if let Some(job) = maybe_job {
+            self.hub
+                .broadcast_job_card(&job, "cancelled by owner")
+                .await;
+        }
+        Ok(true)
+    }
+
+    async fn cancel_job(&self, job_id: Uuid) -> String {
+        match self.cancel_job_by_id(job_id).await {
+            Ok(true) => format!("Cancelled job `{job_id}`."),
+            Ok(false) => format!("Job `{job_id}` not found."),
+            Err(err) => format!("failed cancelling job `{job_id}`: {err}"),
         }
     }
 
@@ -705,7 +708,9 @@ pub async fn run_event_loop(ctx: Arc<DaemonContext>) {
     loop {
         match rx.recv().await {
             Ok(event) => {
-                if event.kind == paw_runtime::MEMORY_CONSOLIDATE_EVENT {
+                if event.kind == paw_runtime::MEMORY_CONSOLIDATE_EVENT
+                    || event.kind == "briefing.run"
+                {
                     let c = Arc::clone(&ctx);
                     tokio::spawn(async move {
                         handle_bus_event(&c, &event).await;
@@ -724,6 +729,13 @@ pub async fn run_event_loop(ctx: Arc<DaemonContext>) {
 
 async fn handle_bus_event(ctx: &Arc<DaemonContext>, event: &paw_core::Event) {
     if event.kind == "briefing.run" {
+        if event.trust == TrustLevel::ExternalUntrusted {
+            warn!(
+                source = %event.source,
+                "ignoring untrusted briefing.run event"
+            );
+            return;
+        }
         let digest = ctx.run_briefing_now(TrustLevel::SystemInternal).await;
         ctx.hub.notify_all("Briefing", &digest).await;
         return;
@@ -1384,6 +1396,16 @@ watched_channels = ["C_ENG"]
         assert_eq!(since, "s2");
         assert_eq!(recorded.lock().await.len(), 2);
         assert!(recorded.lock().await[1].contains("No jobs recorded."));
+
+        // Untrusted `briefing.run` bus events (e.g. from a compromised remote node) must be ignored.
+        let untrusted_brief = paw_core::Event::new(
+            "node.desktop.spoof",
+            "briefing.run",
+            TrustLevel::ExternalUntrusted,
+            json!({}),
+        );
+        handle_bus_event(&ctx, &untrusted_brief).await;
+        assert_eq!(recorded.lock().await.len(), 2);
 
         dc_srv.abort();
         mx_srv.abort();

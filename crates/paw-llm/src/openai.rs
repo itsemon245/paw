@@ -10,6 +10,55 @@ use crate::{
     UsageStats,
 };
 
+const MAX_OPENAI_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn build_openai_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn read_bounded_openai_body(
+    backend: &str,
+    mut resp: reqwest::Response,
+) -> Result<(StatusCode, String), BrainError> {
+    let status = resp.status();
+    if let Some(len) = resp.content_length()
+        && len > MAX_OPENAI_RESPONSE_BYTES as u64
+    {
+        return Err(BrainError::Unavailable {
+            backend: backend.to_owned(),
+            detail: format!(
+                "response Content-Length ({len} bytes) exceeded {MAX_OPENAI_RESPONSE_BYTES}-byte limit"
+            ),
+        });
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| BrainError::Unavailable {
+        backend: backend.to_owned(),
+        detail: err.to_string(),
+    })? {
+        if raw.len().saturating_add(chunk.len()) > MAX_OPENAI_RESPONSE_BYTES {
+            return Err(BrainError::Unavailable {
+                backend: backend.to_owned(),
+                detail: format!("response exceeded {MAX_OPENAI_RESPONSE_BYTES}-byte limit"),
+            });
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok((status, String::from_utf8_lossy(&raw).into_owned()))
+}
+
+fn truncate_error_snippet(raw: &str) -> String {
+    if raw.chars().count() <= 512 {
+        return raw.to_owned();
+    }
+    let mut out: String = raw.chars().take(509).collect();
+    out.push_str("...");
+    out
+}
+
 /// OpenAI-compatible HTTP provider supporting frontier APIs and local `llama.cpp`/`vLLM`/Ollama.
 pub struct OpenAiCompatBackend {
     name: String,
@@ -34,7 +83,7 @@ impl OpenAiCompatBackend {
             model,
             api_key,
             timeout,
-            client: reqwest::Client::new(),
+            client: build_openai_client(),
         }
     }
 }
@@ -180,34 +229,30 @@ impl BrainBackend for OpenAiCompatBackend {
             }
         })?;
 
-        let status = resp.status();
-        let raw_text = resp.text().await.map_err(|err| BrainError::Unavailable {
-            backend: self.name.clone(),
-            detail: err.to_string(),
-        })?;
+        let (status, raw_text) = read_bounded_openai_body(&self.name, resp).await?;
 
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(BrainError::RateLimited {
                 backend: self.name.clone(),
-                detail: raw_text,
+                detail: truncate_error_snippet(&raw_text),
             });
         }
         if status == StatusCode::PAYMENT_REQUIRED {
             return Err(BrainError::QuotaExceeded {
                 backend: self.name.clone(),
-                detail: raw_text,
+                detail: truncate_error_snippet(&raw_text),
             });
         }
         if status.is_client_error() {
             return Err(BrainError::InvalidRequest {
                 backend: self.name.clone(),
-                detail: format!("HTTP {status}: {raw_text}"),
+                detail: format!("HTTP {status}: {}", truncate_error_snippet(&raw_text)),
             });
         }
         if !status.is_success() {
             return Err(BrainError::Unavailable {
                 backend: self.name.clone(),
-                detail: format!("HTTP {status}: {raw_text}"),
+                detail: format!("HTTP {status}: {}", truncate_error_snippet(&raw_text)),
             });
         }
 
@@ -324,11 +369,7 @@ impl OpenAiCompatBackend {
                 }
             }
         })?;
-        let status = resp.status();
-        let raw_text = resp.text().await.map_err(|err| BrainError::Unavailable {
-            backend: self.name.clone(),
-            detail: format!("failed reading HTTP embedding response body: {err}"),
-        })?;
+        let (status, raw_text) = read_bounded_openai_body(&self.name, resp).await?;
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(BrainError::RateLimited {
                 backend: self.name.clone(),

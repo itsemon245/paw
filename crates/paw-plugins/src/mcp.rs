@@ -167,38 +167,7 @@ impl McpClient {
             guard.writer.write_all(encoded.as_bytes()).await?;
             guard.writer.write_all(b"\n").await?;
             guard.writer.flush().await?;
-
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                let bytes = guard.reader.read_line(&mut buf).await?;
-                if bytes == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "MCP server closed stream before responding",
-                    ));
-                }
-                let trimmed = buf.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                // Skip unsolicited server-initiated notifications that carry no matching `id`.
-                if let Ok(peek) = serde_json::from_str::<Value>(trimmed)
-                    && peek.get("id").is_none()
-                {
-                    let notif_method = peek
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
-                    debug!(
-                        plugin = %self.plugin_name,
-                        method = notif_method,
-                        "ignored unsolicited MCP notification"
-                    );
-                    continue;
-                }
-                return Ok(trimmed.to_owned());
-            }
+            read_mcp_response_line(&self.plugin_name, &mut guard.reader, id).await
         })
         .await
         .map_err(|_| PluginError::Timeout {
@@ -234,6 +203,73 @@ impl McpClient {
         }
 
         Ok(resp.result.unwrap_or(Value::Null))
+    }
+}
+
+async fn read_mcp_response_line(
+    plugin_name: &str,
+    reader: &mut Box<dyn AsyncLineReader>,
+    expected_id: u64,
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_STALE_SKIPS: usize = 16;
+
+    let mut raw = Vec::new();
+    let mut stale_skipped = 0_usize;
+    loop {
+        raw.clear();
+        let bytes = (&mut *reader)
+            .take((MAX_MCP_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw)
+            .await?;
+        if bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "MCP server closed stream before responding",
+            ));
+        }
+        if bytes > MAX_MCP_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("MCP server response exceeded {MAX_MCP_LINE_BYTES}-byte cap"),
+            ));
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip unsolicited notifications and stale responses from earlier timed-out requests.
+        if let Ok(peek) = serde_json::from_str::<Value>(trimmed) {
+            if peek.get("id").is_none() {
+                let notif_method = peek
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                debug!(
+                    plugin = %plugin_name,
+                    method = notif_method,
+                    "ignored unsolicited MCP notification"
+                );
+                continue;
+            }
+            if let Some(resp_id) = peek.get("id").and_then(Value::as_u64)
+                && resp_id < expected_id
+                && stale_skipped < MAX_STALE_SKIPS
+            {
+                stale_skipped += 1;
+                debug!(
+                    plugin = %plugin_name,
+                    stale_id = resp_id,
+                    expected_id,
+                    "skipped stale MCP response from earlier timed-out call"
+                );
+                continue;
+            }
+        }
+        return Ok(trimmed.to_owned());
     }
 }
 
