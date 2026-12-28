@@ -72,7 +72,7 @@ fn main() -> Result<()> {
 
     let socket_path = PathBuf::from(expand_tilde(&cli.socket));
     let response = send_ipc_request(&socket_path, &request)?;
-    print_response(&response);
+    print_response(&response)?;
     Ok(())
 }
 
@@ -83,6 +83,9 @@ fn send_ipc_request(socket_path: &PathBuf, request: &IpcRequest) -> Result<IpcRe
             socket_path.display()
         )
     })?;
+    let io_timeout = Some(std::time::Duration::from_secs(15));
+    stream.set_read_timeout(io_timeout)?;
+    stream.set_write_timeout(io_timeout)?;
     let payload = serde_json::to_string(request)?;
     writeln!(stream, "{payload}")?;
     stream.flush()?;
@@ -95,7 +98,7 @@ fn send_ipc_request(socket_path: &PathBuf, request: &IpcRequest) -> Result<IpcRe
     Ok(response)
 }
 
-fn print_response(response: &IpcResponse) {
+fn print_response(response: &IpcResponse) -> Result<()> {
     match response {
         IpcResponse::Status(s) => {
             println!("node: {}", s.node_name);
@@ -107,7 +110,7 @@ fn print_response(response: &IpcResponse) {
         IpcResponse::Jobs { jobs } => {
             if jobs.is_empty() {
                 println!("no jobs recorded");
-                return;
+                return Ok(());
             }
             for job in jobs {
                 println!(
@@ -136,6 +139,21 @@ fn print_response(response: &IpcResponse) {
         IpcResponse::JobSubmitted { job } => {
             println!("queued job {} ({})", job.id, job.title);
         }
-        IpcResponse::Error { message } => println!("error: {message}"),
+        IpcResponse::Error { message } => anyhow::bail!("{message}"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_error_response_returns_err_for_nonzero_exit() {
+        let err = print_response(&IpcResponse::Error {
+            message: "daemon unhealthy".into(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("daemon unhealthy"));
     }
 }

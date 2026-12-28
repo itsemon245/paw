@@ -80,8 +80,8 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
   - [x] Guaranteed worktree cleanup on completion, rejection, or timeout
 
 ### 1.4 Deployment & 24/7 Soak Test
-- [ ] Add `deploy/pawd.service` (`systemd` unit with restart policy & hardened environment)
-- [ ] Add `deploy/rollout.sh` (build → `--self-check` → atomic symlink swap → restart → auto-rollback on failed healthcheck)
+- [x] Add `deploy/pawd.service` (`systemd` unit with restart policy & hardened environment)
+- [x] Add `deploy/rollout.sh` (build → `--self-check` → atomic symlink swap → restart → auto-rollback on failed healthcheck)
 - [ ] Run continuously for 7 days in real workflow; tune noise filters, budgets, and prompt templates
 
 ---

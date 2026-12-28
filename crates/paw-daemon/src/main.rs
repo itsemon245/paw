@@ -1,6 +1,7 @@
 mod dispatch;
 mod ipc;
 mod logging;
+mod systemd;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use crate::dispatch::{
     ChannelHubProgressSink, DaemonContext, run_cron_loop, run_event_loop, run_slack_listener_loop,
     run_telegram_poll_loop,
 };
+use crate::systemd::SdNotifier;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -86,6 +88,50 @@ async fn run_self_check(config: PawConfig, state_dir: PathBuf, redactor: Redacto
     Ok(())
 }
 
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigterm = match signal(SignalKind::terminate()) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    warn!(error = %err, "failed installing SIGTERM handler; falling back to SIGINT");
+                    None
+                }
+            };
+            Self { sigterm }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn wait(self) {
+        #[cfg(unix)]
+        if let Some(mut sigterm) = self.sigterm {
+            tokio::select! {
+                res = tokio::signal::ctrl_c() => {
+                    if let Err(err) = res {
+                        warn!(error = %err, "SIGINT listener error");
+                    }
+                }
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!(error = %err, "SIGINT listener error");
+        }
+    }
+}
+
 async fn serve_daemon(config: PawConfig, state_dir: PathBuf, redactor: Redactor) -> Result<()> {
     let db_path = state_dir.join("paw.sqlite3");
     let socket_path = PathBuf::from(expand_tilde(&config.daemon.socket_path));
@@ -138,6 +184,13 @@ async fn serve_daemon(config: PawConfig, state_dir: PathBuf, redactor: Redactor)
     });
 
     let listener = ipc::bind_socket(&socket_path)?;
+    let shutdown = ShutdownSignal::install();
+    let event_task = tokio::spawn(run_event_loop(Arc::clone(&ctx)));
+    let cron_task = tokio::spawn(run_cron_loop(Arc::clone(&ctx)));
+    let slack_task = tokio::spawn(run_slack_listener_loop(Arc::clone(&ctx)));
+    let telegram_task =
+        telegram_surface.map(|tg| tokio::spawn(run_telegram_poll_loop(tg, Arc::clone(&ctx))));
+
     let schema_version = runtime.store.lock().await.schema_version();
     let plugin_names: Vec<&str> = runtime
         .plugins
@@ -154,22 +207,21 @@ async fn serve_daemon(config: PawConfig, state_dir: PathBuf, redactor: Redactor)
         "pawd listening"
     );
 
-    let event_task = tokio::spawn(run_event_loop(Arc::clone(&ctx)));
-    let cron_task = tokio::spawn(run_cron_loop(Arc::clone(&ctx)));
-    let slack_task = tokio::spawn(run_slack_listener_loop(Arc::clone(&ctx)));
-    let telegram_task =
-        telegram_surface.map(|tg| tokio::spawn(run_telegram_poll_loop(tg, Arc::clone(&ctx))));
+    let notifier = SdNotifier::from_env();
+    let watchdog_task = notifier.spawn_watchdog();
+    notifier.notify_ready("pawd listening");
 
     tokio::select! {
         () = ipc::run_ipc_loop(listener, Arc::clone(&ctx)) => {}
-        sig = tokio::signal::ctrl_c() => {
-            if let Err(err) = sig {
-                warn!(error = %err, "signal listener error");
-            }
+        () = shutdown.wait() => {
             info!("shutdown signal received; stopping pawd");
         }
     }
 
+    notifier.notify_stopping();
+    if let Some(handle) = watchdog_task {
+        handle.abort();
+    }
     event_task.abort();
     cron_task.abort();
     slack_task.abort();
