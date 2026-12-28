@@ -147,6 +147,13 @@ impl JobRunner {
         let tool_specs = self.tool_specs();
 
         for _ in 0..self.max_loop_turns {
+            if self.is_job_cancelled(&mut job).await? {
+                return Ok(JobRunOutcome::Denied {
+                    job,
+                    reason: "job was cancelled".into(),
+                });
+            }
+
             let response = self
                 .brain
                 .complete(&BrainRequest {
@@ -160,9 +167,15 @@ impl JobRunner {
                 .await?;
 
             if response.tool_calls.is_empty() {
-                let store = self.store.lock().await;
-                store.update_job_status(job.id, JobStatus::Completed, now)?;
-                job.status = JobStatus::Completed;
+                if !self
+                    .finalize_job_status(&mut job, JobStatus::Completed, now)
+                    .await?
+                {
+                    return Ok(JobRunOutcome::Denied {
+                        job,
+                        reason: "job was cancelled".into(),
+                    });
+                }
                 info!(job_id = %job.id, backend = %response.backend_used, "job completed");
                 return Ok(JobRunOutcome::Completed {
                     job,
@@ -171,6 +184,12 @@ impl JobRunner {
             }
 
             for call in response.tool_calls {
+                if self.is_job_cancelled(&mut job).await? {
+                    return Ok(JobRunOutcome::Denied {
+                        job,
+                        reason: "job was cancelled".into(),
+                    });
+                }
                 match self
                     .execute_policy_gated_call(&mut job, &call, None, response.cost_usd, now)
                     .await?
@@ -192,13 +211,51 @@ impl JobRunner {
             }
         }
 
-        let store = self.store.lock().await;
-        store.update_job_status(job.id, JobStatus::Failed, now)?;
-        job.status = JobStatus::Failed;
+        if !self
+            .finalize_job_status(&mut job, JobStatus::Failed, now)
+            .await?
+        {
+            return Ok(JobRunOutcome::Denied {
+                job,
+                reason: "job was cancelled".into(),
+            });
+        }
         Ok(JobRunOutcome::Denied {
             job,
             reason: "job exceeded maximum reasoning loop turns".into(),
         })
+    }
+
+    async fn is_job_cancelled(&self, job: &mut Job) -> Result<bool, JobRunnerError> {
+        let store = self.store.lock().await;
+        if store
+            .get_job(job.id)?
+            .is_some_and(|current| current.status == JobStatus::Cancelled)
+        {
+            job.status = JobStatus::Cancelled;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Transition `job` to `target` unless it was concurrently marked `Cancelled`.
+    async fn finalize_job_status(
+        &self,
+        job: &mut Job,
+        target: JobStatus,
+        now: DateTime<Utc>,
+    ) -> Result<bool, JobRunnerError> {
+        let store = self.store.lock().await;
+        if store
+            .get_job(job.id)?
+            .is_some_and(|current| current.status == JobStatus::Cancelled)
+        {
+            job.status = JobStatus::Cancelled;
+            return Ok(false);
+        }
+        store.update_job_status(job.id, target, now)?;
+        job.status = target;
+        Ok(true)
     }
 
     /// Load a persisted pending tool call for `approval_id` and resume execution through `PolicyEngine`.
@@ -247,14 +304,27 @@ impl JobRunner {
             (loaded_job, loaded_grant)
         };
 
+        if job.status == JobStatus::Cancelled {
+            return Ok(JobRunOutcome::Denied {
+                job,
+                reason: "job was cancelled".into(),
+            });
+        }
+
         match self
             .execute_policy_gated_call(&mut job, call, Some(&grant), 0.0, now)
             .await?
         {
             CallStepResult::Executed(output) => {
-                let store = self.store.lock().await;
-                store.update_job_status(job.id, JobStatus::Completed, now)?;
-                job.status = JobStatus::Completed;
+                if !self
+                    .finalize_job_status(&mut job, JobStatus::Completed, now)
+                    .await?
+                {
+                    return Ok(JobRunOutcome::Denied {
+                        job,
+                        reason: "job was cancelled".into(),
+                    });
+                }
                 Ok(JobRunOutcome::Completed {
                     job,
                     final_text: output,
@@ -605,5 +675,99 @@ mod tests {
             .expect("replay evaluated");
         assert!(matches!(replay, JobRunOutcome::Denied { .. }));
         assert_eq!(executions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_job_does_not_execute_approved_call_or_overwrite_status() {
+        let store = Arc::new(Mutex::new(
+            Store::open_in_memory(Redactor::default()).expect("store"),
+        ));
+        let policy = Arc::new(PolicyEngine::default());
+        let proposed = ProposedToolCall {
+            id: "c1".into(),
+            name: "slack.post_message".into(),
+            arguments: json!({"channel": "#eng", "text": "hello"}),
+            target_paths: Vec::new(),
+        };
+        let mut backends: BTreeMap<String, Arc<dyn BrainBackend>> = BTreeMap::new();
+        backends.insert(
+            "stub".into(),
+            Arc::new(SequenceBrain {
+                calls: AtomicUsize::new(0),
+                first_call: proposed,
+            }),
+        );
+        let mut profiles = BTreeMap::new();
+        profiles.insert("fast".into(), vec!["stub".into()]);
+        let brain = Arc::new(BrainRouter::from_parts(profiles, backends));
+
+        let executions = Arc::new(AtomicUsize::new(0));
+        let mut runner = JobRunner::new(Arc::clone(&store), policy, brain);
+        runner.register_tool(Arc::new(CountingTool {
+            spec: ToolSpec {
+                name: "slack.post_message".into(),
+                description: "post to slack".into(),
+                input_schema: json!({}),
+                risk_tier: RiskTier::Tier2ExternalEffect,
+                supports_dry_run: false,
+                required_node: None,
+            },
+            executions: Arc::clone(&executions),
+        }));
+
+        let now = fixed_now();
+        let job = Job::new("cancel me", TrustLevel::ExternalUntrusted);
+        store.lock().await.create_job(&job).expect("create job");
+        let outcome = runner
+            .run_job(job.id, "fast", "post", now)
+            .await
+            .expect("run");
+        let (approval_id, pending_call) = match outcome {
+            JobRunOutcome::WaitingApproval {
+                request,
+                pending_call,
+                ..
+            } => (request.id, pending_call),
+            other => panic!("expected WaitingApproval, got {other:?}"),
+        };
+
+        store
+            .lock()
+            .await
+            .decide_approval(
+                approval_id,
+                &ApprovalDecision::Approved,
+                TrustLevel::OwnerDirect,
+                false,
+                now + Duration::seconds(5),
+            )
+            .expect("approve");
+        store
+            .lock()
+            .await
+            .update_job_status(job.id, JobStatus::Cancelled, now + Duration::seconds(6))
+            .expect("cancel");
+
+        let resumed = runner
+            .execute_approved_call(
+                job.id,
+                approval_id,
+                &pending_call,
+                now + Duration::seconds(7),
+            )
+            .await
+            .expect("resumed");
+        assert!(matches!(
+            resumed,
+            JobRunOutcome::Denied { ref job, .. } if job.status == JobStatus::Cancelled
+        ));
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        let reloaded = store
+            .lock()
+            .await
+            .get_job(job.id)
+            .expect("get")
+            .expect("exists");
+        assert_eq!(reloaded.status, JobStatus::Cancelled);
     }
 }

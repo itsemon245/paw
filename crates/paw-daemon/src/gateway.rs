@@ -6,8 +6,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use paw_channels::{ChannelError, UiSurface};
 use paw_core::{
-    ApprovalDecision, ApprovalRequest, DaemonStatus, Job, JobStatus, MemoryHitSummary, Redactor,
-    TrustLevel,
+    ApprovalDecision, ApprovalRequest, DaemonStatus, Job, MemoryHitSummary, Redactor, TrustLevel,
 };
 use ring::digest::{Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY};
 use ring::hmac;
@@ -327,13 +326,7 @@ async fn handle_cancel_job(id_raw: &str, ctx: &Arc<DaemonContext>) -> HttpRespon
     let Ok(job_id) = Uuid::parse_str(id_raw) else {
         return HttpResponse::error(400, "Bad Request", "invalid job UUID");
     };
-    match ctx
-        .runtime
-        .store
-        .lock()
-        .await
-        .update_job_status(job_id, JobStatus::Cancelled, Utc::now())
-    {
+    match ctx.cancel_job_by_id(job_id).await {
         Ok(true) => HttpResponse::json(200, "OK", &json!({ "cancelled": job_id })),
         Ok(false) => HttpResponse::error(404, "Not Found", "job not found"),
         Err(err) => HttpResponse::error(500, "Internal Server Error", &err.to_string()),

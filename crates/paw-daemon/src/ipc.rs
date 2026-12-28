@@ -2,15 +2,20 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Utc;
-use paw_core::{ApprovalDecision, DaemonStatus, IpcRequest, IpcResponse, JobStatus, TrustLevel};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use paw_core::{ApprovalDecision, DaemonStatus, IpcRequest, IpcResponse, TrustLevel};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::dispatch::DaemonContext;
+
+const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bind an owner-only (`0600`) Unix domain socket for local `paw` CLI control.
 pub fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
@@ -27,16 +32,43 @@ pub fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serve a single newline-delimited JSON-RPC client connection.
+/// Serve a single newline-delimited JSON-RPC client connection with bounded line size and timeouts.
 pub async fn handle_client(stream: UnixStream, ctx: Arc<DaemonContext>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
+    let mut raw = Vec::new();
 
-    while reader.read_line(&mut line).await? > 0 {
+    loop {
+        raw.clear();
+        let read_res = tokio::time::timeout(
+            IPC_IO_TIMEOUT,
+            (&mut reader)
+                .take((MAX_IPC_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut raw),
+        )
+        .await;
+        let bytes = match read_res {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => anyhow::bail!("IPC client read timed out"),
+        };
+        if bytes > MAX_IPC_LINE_BYTES {
+            let err_resp = IpcResponse::Error {
+                message: format!("IPC request exceeded {MAX_IPC_LINE_BYTES}-byte limit"),
+            };
+            let encoded = serde_json::to_string(&err_resp)?;
+            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, async {
+                write_half.write_all(encoded.as_bytes()).await?;
+                write_half.write_all(b"\n").await?;
+                write_half.flush().await
+            })
+            .await;
+            anyhow::bail!("IPC client exceeded maximum request line size");
+        }
+        let line = String::from_utf8_lossy(&raw);
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            line.clear();
             continue;
         }
         let response = match serde_json::from_str::<IpcRequest>(trimmed) {
@@ -46,10 +78,13 @@ pub async fn handle_client(stream: UnixStream, ctx: Arc<DaemonContext>) -> Resul
             },
         };
         let encoded = serde_json::to_string(&response)?;
-        write_half.write_all(encoded.as_bytes()).await?;
-        write_half.write_all(b"\n").await?;
-        write_half.flush().await?;
-        line.clear();
+        tokio::time::timeout(IPC_IO_TIMEOUT, async {
+            write_half.write_all(encoded.as_bytes()).await?;
+            write_half.write_all(b"\n").await?;
+            write_half.flush().await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("IPC client write timed out"))??;
     }
     Ok(())
 }
@@ -120,24 +155,17 @@ async fn dispatch_request(request: IpcRequest, ctx: &Arc<DaemonContext>) -> IpcR
                 message: err.to_string(),
             },
         },
-        IpcRequest::CancelJob { job_id } => {
-            let res = ctx.runtime.store.lock().await.update_job_status(
-                job_id,
-                JobStatus::Cancelled,
-                Utc::now(),
-            );
-            match res {
-                Ok(true) => IpcResponse::Ack {
-                    message: format!("cancelled job `{job_id}`"),
-                },
-                Ok(false) => IpcResponse::Error {
-                    message: format!("job `{job_id}` not found"),
-                },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-            }
-        }
+        IpcRequest::CancelJob { job_id } => match ctx.cancel_job_by_id(job_id).await {
+            Ok(true) => IpcResponse::Ack {
+                message: format!("cancelled job `{job_id}`"),
+            },
+            Ok(false) => IpcResponse::Error {
+                message: format!("job `{job_id}` not found"),
+            },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
         IpcRequest::RunPrompt { prompt, profile } => match ctx
             .submit_and_spawn_job(&prompt, profile, TrustLevel::OwnerDirect)
             .await
@@ -192,11 +220,17 @@ async fn handle_consolidate_memory(ctx: &Arc<DaemonContext>) -> IpcResponse {
 }
 
 pub async fn run_ipc_loop(listener: UnixListener, ctx: Arc<DaemonContext>) {
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                    warn!("IPC concurrency limit reached; dropping client connection");
+                    continue;
+                };
                 let c = Arc::clone(&ctx);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(err) = handle_client(stream, c).await {
                         warn!(error = %err, "IPC client session ended with error");
                     }
