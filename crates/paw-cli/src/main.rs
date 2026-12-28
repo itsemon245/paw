@@ -1,22 +1,20 @@
+mod ops;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use paw_core::{IpcRequest, IpcResponse, expand_tilde};
+use paw_core::{DEFAULT_CONFIG_PATH, DEFAULT_ENV_PATH, IpcRequest, IpcResponse, expand_tilde};
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(name = "paw", version, about = "CLI control surface for pawd")]
 struct Cli {
-    /// Path to `pawd` Unix socket.
-    #[arg(
-        long,
-        env = "PAW_SOCKET",
-        default_value = "~/.local/state/paw/pawd.sock"
-    )]
-    socket: String,
+    /// Path to `pawd` Unix socket (overrides `daemon.socket_path` from config).
+    #[arg(long, env = "PAW_SOCKET")]
+    socket: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -24,6 +22,45 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Guided first-time setup creating ~/.config/paw/config.toml and 0600 pawd.env.
+    Init {
+        /// Custom config file path (defaults to ~/.config/paw/config.toml).
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Custom env file path (defaults to ~/.config/paw/pawd.env).
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        /// Overwrite existing config/env files.
+        #[arg(long)]
+        force: bool,
+        /// Accept defaults without interactive prompts.
+        #[arg(long)]
+        non_interactive: bool,
+    },
+    /// Start `pawd` in the background (or via `systemd --user` if enabled).
+    Start {
+        /// Optional explicit config file path.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Stop a running `pawd` instance cleanly.
+    Stop {
+        /// Optional explicit config file path.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Restart `pawd` cleanly.
+    Restart {
+        /// Optional explicit config file path.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Run a single-command health diagnostic (config, brains, daemon IPC, gateway, storage).
+    Doctor {
+        /// Optional explicit config file path.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
     /// Show daemon status and connected surfaces/plugins.
     Status,
     /// List active and recent background jobs.
@@ -74,7 +111,31 @@ enum MemoryAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let socket_override = cli.socket.as_deref();
+
     let request = match cli.command {
+        Command::Init {
+            config,
+            env_file,
+            force,
+            non_interactive,
+        } => {
+            let config_path =
+                config.unwrap_or_else(|| PathBuf::from(expand_tilde(DEFAULT_CONFIG_PATH)));
+            let env_path =
+                env_file.unwrap_or_else(|| PathBuf::from(expand_tilde(DEFAULT_ENV_PATH)));
+            return ops::run_init(&ops::InitOptions {
+                config_path,
+                env_path,
+                state_dir: None,
+                force,
+                non_interactive,
+            });
+        }
+        Command::Start { config } => return ops::run_start(socket_override, config.as_deref()),
+        Command::Stop { config } => return ops::run_stop(socket_override, config.as_deref()),
+        Command::Restart { config } => return ops::run_restart(socket_override, config.as_deref()),
+        Command::Doctor { config } => return ops::run_doctor(socket_override, config.as_deref()),
         Command::Status => IpcRequest::Status,
         Command::Jobs { limit } => IpcRequest::ListJobs { limit },
         Command::Logs { job_id } => IpcRequest::JobLogs { job_id },
@@ -93,13 +154,16 @@ fn main() -> Result<()> {
         } => IpcRequest::ConsolidateMemory,
     };
 
-    let socket_path = PathBuf::from(expand_tilde(&cli.socket));
+    let socket_path = ops::resolve_effective_socket(socket_override, None);
     let response = send_ipc_request(&socket_path, &request)?;
     print_response(&response)?;
     Ok(())
 }
 
-fn send_ipc_request(socket_path: &PathBuf, request: &IpcRequest) -> Result<IpcResponse> {
+pub(crate) fn send_ipc_request(
+    socket_path: &std::path::Path,
+    request: &IpcRequest,
+) -> Result<IpcResponse> {
     let mut stream = UnixStream::connect(socket_path).with_context(|| {
         format!(
             "failed to connect to pawd at {} (is pawd running?)",
