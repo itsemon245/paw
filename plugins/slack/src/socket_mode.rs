@@ -307,13 +307,21 @@ impl Rfc6455SocketConnection {
 
     async fn read_raw_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, PluginError> {
         let mut head = [0_u8; 2];
-        match self.stream.read_exact(&mut head).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(err) => {
+        let head_res =
+            tokio::time::timeout(Duration::from_secs(120), self.stream.read_exact(&mut head)).await;
+        match head_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Ok(Err(err)) => {
                 return Err(PluginError::Transport(format!(
                     "WS frame header read failed: {err}"
                 )));
+            }
+            Err(_) => {
+                return Err(PluginError::Timeout {
+                    operation: "slack.socket_mode.read_frame".into(),
+                    timeout_secs: 120,
+                });
             }
         }
 

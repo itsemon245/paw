@@ -96,10 +96,13 @@ pub struct HttpSlackApiClient {
     client: reqwest::Client,
 }
 
+const MAX_SLACK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 impl HttpSlackApiClient {
     pub fn new(config: &SlackConfig, redactor: Redactor) -> Result<Self, PluginError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| PluginError::Transport(format!("failed building HTTP client: {err}")))?;
         Ok(Self {
@@ -119,8 +122,29 @@ impl HttpSlackApiClient {
         Ok(&self.bot_token)
     }
 
-    async fn parse_slack_response(&self, resp: reqwest::Response) -> Result<Value, PluginError> {
-        let body: Value = resp.json().await.map_err(|err| {
+    async fn parse_slack_response(
+        &self,
+        mut resp: reqwest::Response,
+    ) -> Result<Value, PluginError> {
+        if let Some(len) = resp.content_length()
+            && len > MAX_SLACK_RESPONSE_BYTES as u64
+        {
+            return Err(PluginError::Transport(format!(
+                "Slack response Content-Length ({len} bytes) exceeded {MAX_SLACK_RESPONSE_BYTES}-byte limit"
+            )));
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            PluginError::Transport(self.redactor.redact(&format!("Slack read failed: {err}")))
+        })? {
+            if raw.len().saturating_add(chunk.len()) > MAX_SLACK_RESPONSE_BYTES {
+                return Err(PluginError::Transport(format!(
+                    "Slack response exceeded {MAX_SLACK_RESPONSE_BYTES}-byte limit"
+                )));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let body: Value = serde_json::from_slice(&raw).map_err(|err| {
             PluginError::Transport(self.redactor.redact(&format!("invalid Slack JSON: {err}")))
         })?;
         if body.get("ok").and_then(Value::as_bool) != Some(true) {

@@ -174,7 +174,11 @@ fn matches_prefix(path: &str, prefix: &str) -> bool {
 
 fn is_secret_path(norm: &str) -> bool {
     let file_name = norm.rsplit('/').next().unwrap_or(norm);
-    if matches_prefix(norm, "~/.ssh") || norm.contains("/.ssh/") || norm.ends_with("/.ssh") {
+    if matches_prefix(norm, "~/.ssh")
+        || matches_prefix(norm, ".ssh")
+        || norm.contains("/.ssh/")
+        || norm.ends_with("/.ssh")
+    {
         return true;
     }
     if matches_prefix(norm, "secrets") || norm.contains("/secrets/") || norm.ends_with("/secrets") {
@@ -441,6 +445,23 @@ pub async fn run_verify_command(
     })
 }
 
+const SAFE_SUBPROCESS_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTC_WRAPPER",
+    "SSH_AUTH_SOCK",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+];
+
 async fn run_subprocess(
     cwd: &Path,
     program: &str,
@@ -448,6 +469,12 @@ async fn run_subprocess(
     timeout: Duration,
 ) -> Result<ProcessOutput, PluginError> {
     let mut cmd = Command::new(program);
+    cmd.env_clear();
+    for key in SAFE_SUBPROCESS_ENV {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
