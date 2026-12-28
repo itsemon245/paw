@@ -7,17 +7,26 @@ A local-first, Linux-native personal AI daemon (`pawd`) and CLI (`paw`) designed
 
 Once the core runtime and guardrails are live, `paw` itself will be used to help develop, test, and extend this repository through isolated worktrees and PR review.
 
+## Quickstart
+
+```bash
+make install          # builds & installs `paw`, `pawd`, `paw-node` into ~/.local/bin
+paw init              # guided setup: detects agy/claude, generates 0600 tokens, writes ~/.config/paw/
+paw start             # starts pawd in the background (or via systemd --user if enabled)
+paw doctor            # single-command health check (config, brains, daemon IPC, gateway, storage)
+paw status            # inspect running daemon status
+```
+
 ## Current Status
 
 | Phase / Milestone | Status | Summary |
 | :--- | :--- | :--- |
 | **Phase 0 — Bootstrap & Guardrails** | Done | Rust workspace (`edition = "2024"`), strict Clippy/shortcut bans, `AGENTS.md` + `.agents/rules/`, `paw-harness` drift checks, git hooks, and GitHub Actions CI. |
-| **Milestone 1.1 — Core, Policy & Store** | Done | Domain contracts, canonical SHA-256 arg hashing, protected `paw-policy` security kernel, bundled SQLite WAL store with FTS5 memory & crash recovery. |
-| **Milestone 1.2 — Brains, Runtime, Channels & IPC** | Done | `paw-llm` (`agy` + `claude` + OpenAI-compat router with fallback), `paw-runtime` (EventBus, Cron, FastPathRouter, policy-gated `JobRunner`), `paw-channels` (`ChannelHub` + Telegram Bot), and `0600` Unix socket IPC (`paw` ↔ `pawd`). |
-| **Milestone 1.3 — Plugins & Reference Connectors** | Next | Native + out-of-process MCP `PluginHost`, plus `briefing`, `slack`, and `worktree-runner` plugins. |
-| **Milestone 1.4 — 24/7 Ops & Soak Test** | Planned | `systemd` unit, atomic rollout/rollback script, and 7-day real-world soak. |
+| **Phase 1 (`v0.1`) — 24/7 Core & Plugins** | Code Done | `paw-core`, protected `paw-policy`, `paw-store` (SQLite WAL/FTS5), `paw-llm` (`agy`/`claude`/HTTP), `paw-runtime`, `paw-plugins` (native + MCP), `briefing`/`slack`/`worktree-runner`, `deploy/pawd.service`, `deploy/rollout.sh`. Ready for 7-day live soak test. |
+| **Phase 2 (`v0.2`) — Memory, Gateway, Nodes & MCP** | Backend Done | Hybrid FTS5+vector memory, Markdown projections, nightly sleep pass, authenticated HTTP+WS Gateway API, `paw-node` RPC, Discord/Matrix adapters, and `homelab-health`/`github-monitor` MCP servers. Remaining: Android companion app + live self-hosting PR. |
+| **Phases 3–5 (`v0.5`–`v1.0`) — Desktop, Voice, AR, Local ML** | Planned | Hyprland/Wayland/AT-SPI2/PipeWire, local VAD/STT/TTS, webcam/AR `wgpu` overlay, and local GPU inference. |
 
-### Quick Verify
+### Developer Verification
 
 ```bash
 make install-hooks
