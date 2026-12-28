@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use paw_core::{ApprovalRequest, Job, Redactor};
@@ -7,10 +8,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
-use uuid::Uuid;
 
 use crate::commands::{OwnerCommand, parse_callback_action, parse_owner_command};
-use crate::{ChannelError, UiSurface};
+use crate::{
+    BoundedCardMap, ChannelError, MAX_HTTP_RESPONSE_BYTES, UiSurface, build_no_redirect_client,
+    read_bounded_body, truncate_chars,
+};
+
+const MAX_TELEGRAM_TEXT_CHARS: usize = 4000;
+const TELEGRAM_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Telegram Bot remote control surface restricted strictly to one verified `owner_chat_id`.
 pub struct TelegramSurface {
@@ -18,7 +24,16 @@ pub struct TelegramSurface {
     owner_chat_id: i64,
     redactor: Redactor,
     client: reqwest::Client,
-    job_message_ids: Arc<Mutex<HashMap<Uuid, i64>>>,
+    job_message_ids: Arc<Mutex<BoundedCardMap>>,
+}
+
+impl fmt::Debug for TelegramSurface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramSurface")
+            .field("api_base", &"[REDACTED]")
+            .field("owner_chat_id", &self.owner_chat_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TelegramSurface {
@@ -27,8 +42,8 @@ impl TelegramSurface {
             api_base: format!("https://api.telegram.org/bot{bot_token}"),
             owner_chat_id,
             redactor,
-            client: reqwest::Client::new(),
-            job_message_ids: Arc::new(Mutex::new(HashMap::new())),
+            client: build_no_redirect_client(TELEGRAM_HTTP_TIMEOUT),
+            job_message_ids: Arc::new(Mutex::new(BoundedCardMap::default())),
         }
     }
 
@@ -86,6 +101,30 @@ impl TelegramSurface {
         None
     }
 
+    async fn parse_telegram_response<T: for<'de> Deserialize<'de> + Default>(
+        &self,
+        resp: reqwest::Response,
+        fallback_err: &str,
+    ) -> Result<Option<T>, ChannelError> {
+        let (status, body) =
+            read_bounded_body(resp, MAX_HTTP_RESPONSE_BYTES, &self.redactor).await?;
+        let parsed: TelegramApiResponse<T> = serde_json::from_str(&body).map_err(|err| {
+            if status.is_success() {
+                ChannelError::Transport(self.redactor.redact(&err.to_string()))
+            } else {
+                let snippet = truncate_chars(&self.redactor.redact(&body), 256);
+                ChannelError::Transport(format!("telegram HTTP {}: {snippet}", status.as_u16()))
+            }
+        })?;
+        if !parsed.ok || !status.is_success() {
+            return Err(ChannelError::Transport(
+                self.redactor
+                    .redact(parsed.description.as_deref().unwrap_or(fallback_err)),
+            ));
+        }
+        Ok(parsed.result)
+    }
+
     /// Acknowledge an inline keyboard callback press so Telegram clears the button spinner.
     pub async fn answer_callback_query(
         &self,
@@ -98,7 +137,7 @@ impl TelegramSurface {
         });
         if let Some(note) = text {
             let scrubbed = self.redactor.redact(note);
-            payload["text"] = json!(scrubbed.chars().take(180).collect::<String>());
+            payload["text"] = json!(truncate_chars(&scrubbed, 180));
         }
         let resp = self
             .client
@@ -107,20 +146,9 @@ impl TelegramSurface {
             .send()
             .await
             .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
-        let parsed: TelegramApiResponse<serde_json::Value> = resp
-            .json()
-            .await
-            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
-        if !parsed.ok {
-            return Err(ChannelError::Transport(
-                self.redactor.redact(
-                    parsed
-                        .description
-                        .as_deref()
-                        .unwrap_or("answerCallbackQuery failed"),
-                ),
-            ));
-        }
+        let _: Option<serde_json::Value> = self
+            .parse_telegram_response(resp, "answerCallbackQuery failed")
+            .await?;
         Ok(())
     }
 
@@ -143,18 +171,9 @@ impl TelegramSurface {
             .send()
             .await
             .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
-
-        let parsed: TelegramApiResponse<Vec<TelegramUpdate>> = resp
-            .json()
-            .await
-            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
-        if !parsed.ok {
-            return Err(ChannelError::Transport(
-                self.redactor
-                    .redact(parsed.description.as_deref().unwrap_or("telegram error")),
-            ));
-        }
-        Ok(parsed.result.unwrap_or_default())
+        let updates: Option<Vec<TelegramUpdate>> =
+            self.parse_telegram_response(resp, "telegram error").await?;
+        Ok(updates.unwrap_or_default())
     }
 
     async fn send_message(
@@ -163,7 +182,7 @@ impl TelegramSurface {
         reply_markup: Option<serde_json::Value>,
     ) -> Result<i64, ChannelError> {
         let url = format!("{}/sendMessage", self.api_base);
-        let scrubbed = self.redactor.redact(text);
+        let scrubbed = truncate_chars(&self.redactor.redact(text), MAX_TELEGRAM_TEXT_CHARS);
         let mut payload = json!({
             "chat_id": self.owner_chat_id,
             "text": scrubbed,
@@ -178,26 +197,15 @@ impl TelegramSurface {
             .send()
             .await
             .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
-        let parsed: TelegramApiResponse<TelegramSentMessage> = resp
-            .json()
-            .await
-            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
-        if !parsed.ok {
-            return Err(ChannelError::Transport(
-                self.redactor.redact(
-                    parsed
-                        .description
-                        .as_deref()
-                        .unwrap_or("sendMessage failed"),
-                ),
-            ));
-        }
-        Ok(parsed.result.map_or(0, |m| m.message_id))
+        let sent: Option<TelegramSentMessage> = self
+            .parse_telegram_response(resp, "sendMessage failed")
+            .await?;
+        Ok(sent.map_or(0, |m| m.message_id))
     }
 
     async fn edit_message(&self, message_id: i64, text: &str) -> Result<(), ChannelError> {
         let url = format!("{}/editMessageText", self.api_base);
-        let scrubbed = self.redactor.redact(text);
+        let scrubbed = truncate_chars(&self.redactor.redact(text), MAX_TELEGRAM_TEXT_CHARS);
         let payload = json!({
             "chat_id": self.owner_chat_id,
             "message_id": message_id,
@@ -210,20 +218,9 @@ impl TelegramSurface {
             .send()
             .await
             .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
-        let parsed: TelegramApiResponse<serde_json::Value> = resp
-            .json()
-            .await
-            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
-        if !parsed.ok {
-            return Err(ChannelError::Transport(
-                self.redactor.redact(
-                    parsed
-                        .description
-                        .as_deref()
-                        .unwrap_or("editMessageText failed"),
-                ),
-            ));
-        }
+        let _: Option<serde_json::Value> = self
+            .parse_telegram_response(resp, "editMessageText failed")
+            .await?;
         Ok(())
     }
 }
@@ -249,14 +246,22 @@ impl UiSurface for TelegramSurface {
             job.step_count,
             detail
         );
-        let existing_id = self.job_message_ids.lock().await.get(&job.id).copied();
+        let existing_id = self
+            .job_message_ids
+            .lock()
+            .await
+            .get(&job.id)
+            .and_then(|s| s.parse::<i64>().ok());
         if let Some(msg_id) = existing_id
             && self.edit_message(msg_id, &text).await.is_ok()
         {
             return Ok(());
         }
         let new_id = self.send_message(&text, None).await?;
-        self.job_message_ids.lock().await.insert(job.id, new_id);
+        self.job_message_ids
+            .lock()
+            .await
+            .insert(job.id, new_id.to_string());
         Ok(())
     }
 
@@ -328,10 +333,12 @@ pub struct TelegramCallbackQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn unauthorized_chat_id_messages_and_callbacks_are_dropped() {
         let tg = TelegramSurface::new("dummy-token-value", 424_242, Redactor::default());
+        assert!(!format!("{tg:?}").contains("dummy-token-value"));
         let id = Uuid::new_v4();
 
         let stranger_msg = TelegramUpdate {

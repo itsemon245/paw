@@ -158,6 +158,11 @@ async fn run_cli_subprocess(
     timeout: Duration,
 ) -> Result<CliOutput, BrainError> {
     let mut cmd = Command::new(command);
+    for (key, _) in std::env::vars() {
+        if key.starts_with("PAW_") {
+            cmd.env_remove(key);
+        }
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
