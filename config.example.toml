@@ -30,6 +30,19 @@ enabled = false
 bot_token = "${PAW_TELEGRAM_BOT_TOKEN}"
 owner_chat_id = 0
 
+[channels.discord]
+enabled = false
+bot_token = "${PAW_DISCORD_BOT_TOKEN}"
+owner_user_id = ""
+channel_id = ""
+
+[channels.matrix]
+enabled = false
+homeserver_url = "https://matrix.example.org"
+access_token = "${PAW_MATRIX_ACCESS_TOKEN}"
+owner_user_id = ""
+room_id = ""
+
 # Capability profiles map logical roles -> ordered fallback list of configured backends
 [brains.profiles]
 fast = ["agy", "claude"]
@@ -58,19 +71,32 @@ timeout_secs = 600
 [plugins]
 enabled = [] # e.g. ["briefing", "slack", "worktree-runner"]
 
-# Example out-of-process MCP plugin (any language: Rust, Go, Python, TypeScript)
+# Example out-of-process MCP plugins (any language: Rust, Go, Python, TypeScript)
+# Reference zero-dependency stdio servers live under `mcp-servers/`.
 # Supports `transport = "stdio"` (with `command`) or `transport = "unix"` (with `socket_path`).
 # [[plugins.mcp]]
-# name = "github"
-# command = "github-mcp-server"
-# args = []
+# name = "homelab"
+# command = "python3"
+# args = ["mcp-servers/homelab-health/server.py"]
 # transport = "stdio"
-# timeout_secs = 30
+# timeout_secs = 10
+# max_risk_tier = "tier0_read_only"
+# [plugins.mcp.env]
+# PAW_HOMELAB_ALLOWED_PATHS = "/,/home"
+# PAW_HOMELAB_PROBE_ALLOWLIST = "http://127.0.0.1:8787"
+#
+# [[plugins.mcp]]
+# name = "github"
+# command = "python3"
+# args = ["mcp-servers/github-monitor/server.py"]
+# transport = "stdio"
+# timeout_secs = 15
 # max_risk_tier = "tier2_external"
 # [plugins.mcp.env]
 # GITHUB_TOKEN = "${PAW_GITHUB_TOKEN}"
+# PAW_GITHUB_ALLOWED_REPOS = "itsemon245/paw"
 # [plugins.mcp.tool_overrides]
-# "github.delete_branch" = "tier3_destructive"
+# "github.create_issue_comment" = "tier2_external"
 
 # Reference Plugin 1 — Personalized Briefing (`plugins/briefing`)
 # [plugins.settings.briefing]

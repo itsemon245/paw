@@ -228,8 +228,8 @@ paw/
 │   ├── paw-llm/                   # [Done] BrainRouter (`agy`, `claude`, OpenAI-compat HTTP) with fallback
 │   ├── paw-plugins/               # [Done] PluginRegistry, native trait, MCP stdio/socket client
 │   ├── paw-runtime/               # [Done] EventBus, CronScheduler, FastPathRouter, policy-gated JobRunner
-│   ├── paw-channels/              # [Done] UiSurface trait, ChannelHub, command parser, Telegram Bot adapter
-│   ├── paw-daemon/                # [Done] `pawd` binary, redacted tracing, `0600` Unix IPC, Telegram polling, `--self-check`
+│   ├── paw-channels/              # [Done] UiSurface trait, ChannelHub, command parser, Telegram/Discord/Matrix adapters
+│   ├── paw-daemon/                # [Done] `pawd` binary, redacted tracing, `0600` Unix IPC, Gateway API, `paw-node` RPC, `--self-check`
 │   ├── paw-cli/                   # [Done] `paw` CLI (`status`, `jobs`, `logs`, `approve`, `reject`, `cancel`, `run`, `memory`)
 │   ├── paw-node/                  # [Done] `paw-node` remote capability node client (24/7 Core + Desktop split)
 │   └── paw-harness/               # [Done][PROTECTED] Suppression lockdown, crate boundaries, anti-drift tests
@@ -237,6 +237,7 @@ paw/
 │   ├── briefing/                  # Scheduled RSS/Atom/HN/GitHub feed fetcher + personalized digest
 │   ├── slack/                     # Slack Socket Mode listener + pre-filter/triage + approval-gated tools
 │   └── worktree-runner/           # Isolated git worktree manager, merge-to-staging, test runner, Tier 2 push
+├── mcp-servers/                   # [Done] Reference out-of-process stdio MCP servers (homelab-health, github-monitor)
 ├── skills/                        # [Planned] Declarative workflow prompts & playbooks (Markdown/TOML)
 ├── deploy/                        # [Done] Hardened systemd unit, rollout/rollback script, ops guide
 └── tests/                         # [Planned] End-to-end integration tests

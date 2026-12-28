@@ -481,4 +481,364 @@ done
         server.abort();
         let _ = fs::remove_file(&sock_path);
     }
+
+    type StubHttpResponse = (&'static str, Vec<(&'static str, &'static str)>, String);
+
+    async fn spawn_stub_http_server(
+        responses: Vec<StubHttpResponse>,
+    ) -> (
+        String,
+        Arc<tokio::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::fmt::Write as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            for (status, extra_headers, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut data = Vec::new();
+                let mut chunk = [0_u8; 2048];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break data.len();
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let hdr_text = String::from_utf8_lossy(&data[..header_end]);
+                let content_len: usize = hdr_text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while data.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                }
+                seen_clone
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&data).into_owned());
+                let mut hdrs = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in extra_headers {
+                    let _ = write!(hdrs, "{k}: {v}\r\n");
+                }
+                hdrs.push_str("\r\n");
+                let _ = stream.write_all(hdrs.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    #[tokio::test]
+    async fn reference_homelab_health_mcp_server_works_and_enforces_allowlists() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mcp-servers/homelab-health/server.py");
+        let (origin, _seen, server) = spawn_stub_http_server(vec![
+            ("200 OK", vec![], r#"{"ok":true}"#.into()),
+            (
+                "302 Found",
+                vec![("Location", "http://169.254.169.254/latest")],
+                String::new(),
+            ),
+        ])
+        .await;
+
+        let mut env = BTreeMap::new();
+        env.insert("PAW_HOMELAB_ALLOWED_PATHS".into(), "/tmp".into());
+        env.insert("PAW_HOMELAB_PROBE_ALLOWLIST".into(), origin.clone());
+
+        let cfg = McpPluginConfig {
+            name: "homelab".into(),
+            command: Some("python3".into()),
+            args: vec![script.to_string_lossy().into_owned()],
+            socket_path: None,
+            env,
+            transport: "stdio".into(),
+            timeout_secs: 10,
+            max_risk_tier: RiskTier::Tier0ReadOnly,
+            tool_overrides: BTreeMap::new(),
+        };
+
+        let mut registry = PluginRegistry::new();
+        registry.attach_mcp(&cfg).await.expect("attach homelab mcp");
+
+        let disk = registry.get_tool("homelab.disk_usage").expect("disk_usage");
+        assert_eq!(disk.spec().risk_tier, RiskTier::Tier0ReadOnly);
+        let disk_out: Value =
+            serde_json::from_str(&disk.execute(json!({"path": "/tmp"})).await.expect("disk"))
+                .expect("json");
+        assert!(disk_out["total_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(disk.execute(json!({"path": "/etc"})).await.is_err());
+        assert!(disk.execute(json!({"path": "/tmp/../etc"})).await.is_err());
+        assert!(disk.execute(json!({"path": "/tmp2"})).await.is_err());
+
+        let summary = registry
+            .get_tool("homelab.system_summary")
+            .expect("system_summary");
+        let sum_out: Value =
+            serde_json::from_str(&summary.execute(json!({})).await.expect("summary"))
+                .expect("json");
+        assert!(sum_out.is_object());
+
+        let probe = registry.get_tool("homelab.http_probe").expect("http_probe");
+        let probe_out: Value = serde_json::from_str(
+            &probe
+                .execute(json!({"url": format!("{origin}/healthz")}))
+                .await
+                .expect("probe"),
+        )
+        .expect("json");
+        assert_eq!(probe_out["status"], 200);
+        assert_eq!(probe_out["ok"], true);
+
+        let redir_err = probe
+            .execute(json!({"url": format!("{origin}/redir")}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(redir_err.contains("redirect refused"));
+        assert!(
+            probe
+                .execute(json!({"url": "http://169.254.169.254/latest/meta-data/"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            probe
+                .execute(json!({"url": format!("{origin}/healthz#frag")}))
+                .await
+                .is_err()
+        );
+        assert!(
+            probe
+                .execute(json!({"url": format!("{origin}/healthz"), "timeout_secs": -1}))
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    fn github_mcp_cfg(
+        name: &str,
+        base: &str,
+        token: &str,
+        max_risk_tier: RiskTier,
+    ) -> McpPluginConfig {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mcp-servers/github-monitor/server.py");
+        let mut env = BTreeMap::new();
+        env.insert("PAW_GITHUB_API_BASE".into(), base.into());
+        env.insert("PAW_GITHUB_ALLOWED_REPOS".into(), "itsemon245/paw".into());
+        env.insert("GITHUB_TOKEN".into(), token.into());
+        McpPluginConfig {
+            name: name.into(),
+            command: Some("python3".into()),
+            args: vec![script.to_string_lossy().into_owned()],
+            socket_path: None,
+            env,
+            transport: "stdio".into(),
+            timeout_secs: 10,
+            max_risk_tier,
+            tool_overrides: BTreeMap::new(),
+        }
+    }
+
+    fn github_stub_responses(token: &str) -> Vec<StubHttpResponse> {
+        vec![
+            (
+                "200 OK",
+                vec![],
+                json!([{"number": 4, "title": "Gateway API", "state": "open", "draft": false, "user": {"login": "itsemon245"}, "head": {"ref": "feat/gw"}, "html_url": "https://github.com/itsemon245/paw/pull/4"}]).to_string(),
+            ),
+            (
+                "200 OK",
+                vec![],
+                json!({"workflow_runs": [{"id": 77, "name": "CI", "status": "completed", "conclusion": "success", "head_branch": "main", "html_url": "https://github.com/itsemon245/paw/actions/runs/77"}]}).to_string(),
+            ),
+            (
+                "201 Created",
+                vec![],
+                json!({"id": 501, "html_url": "https://github.com/itsemon245/paw/pull/4#issuecomment-501"}).to_string(),
+            ),
+            ("500 Internal Server Error", vec![], format!("upstream leak {token}")),
+            (
+                "302 Found",
+                vec![("Location", "https://evil.example/steal")],
+                String::new(),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn reference_github_monitor_mcp_server_works_enforces_risk_tiers_and_redacts_token() {
+        let token = "ghp_super_secret_reference_token_999";
+        let (base, seen, server) = spawn_stub_http_server(github_stub_responses(token)).await;
+
+        let mut registry = PluginRegistry::new();
+        registry
+            .attach_mcp(&github_mcp_cfg(
+                "github",
+                &base,
+                token,
+                RiskTier::Tier2ExternalEffect,
+            ))
+            .await
+            .expect("attach github mcp");
+
+        let prs = registry.get_tool("github.list_pull_requests").expect("prs");
+        assert_eq!(prs.spec().risk_tier, RiskTier::Tier0ReadOnly);
+        let prs_out: Value = serde_json::from_str(
+            &prs.execute(json!({"repo": "ItsEmon245/Paw"}))
+                .await
+                .expect("prs"),
+        )
+        .expect("json");
+        assert_eq!(prs_out["count"], 1);
+        assert!(
+            prs.execute(json!({"repo": "other/secret-repo"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            prs.execute(json!({"repo": "itsemon245/paw\n"}))
+                .await
+                .is_err()
+        );
+        assert!(prs.execute(json!({"repo": "../paw"})).await.is_err());
+
+        let ci = registry.get_tool("github.get_ci_status").expect("ci");
+        let ci_out: Value = serde_json::from_str(
+            &ci.execute(json!({"repo": "itsemon245/paw", "branch": "main"}))
+                .await
+                .expect("ci"),
+        )
+        .expect("json");
+        assert_eq!(ci_out["workflow_runs"][0]["conclusion"], "success");
+
+        let comment = registry
+            .get_tool("github.create_issue_comment")
+            .expect("comment");
+        assert_eq!(comment.spec().risk_tier, RiskTier::Tier2ExternalEffect);
+        let comment_out: Value = serde_json::from_str(
+            &comment
+                .execute(json!({"repo": "itsemon245/paw", "issue_number": 4, "body": format!("token {token}")}))
+                .await
+                .expect("comment"),
+        )
+        .expect("json");
+        assert_eq!(comment_out["id"], 501);
+
+        let err = prs
+            .execute(json!({"repo": "itsemon245/paw"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(token));
+        assert!(err.contains("[REDACTED]"));
+
+        let redir_err = prs
+            .execute(json!({"repo": "itsemon245/paw"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(redir_err.contains("redirect refused"));
+
+        registry
+            .attach_mcp(&github_mcp_cfg(
+                "github_ro",
+                &base,
+                token,
+                RiskTier::Tier0ReadOnly,
+            ))
+            .await
+            .expect("attach ro");
+        let ro_comment = registry
+            .get_tool("github_ro.create_issue_comment")
+            .expect("ro");
+        assert!(matches!(
+            ro_comment
+                .execute(json!({"repo": "itsemon245/paw", "issue_number": 4, "body": "no"}))
+                .await
+                .unwrap_err(),
+            PluginError::NotAllowed(_)
+        ));
+
+        let reqs = seen.lock().await;
+        assert!(reqs[0].contains(&format!("Authorization: Bearer {token}")));
+        let comment_body = reqs[2].split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(!comment_body.contains(token));
+        assert!(comment_body.contains("[REDACTED]"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reference_mcp_servers_survive_malformed_params_and_arguments() {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::process::Command;
+
+        for rel in [
+            "../../mcp-servers/homelab-health/server.py",
+            "../../mcp-servers/github-monitor/server.py",
+        ] {
+            let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let mut child = Command::new("python3")
+                .arg(&script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn python mcp");
+            let mut stdin = child.stdin.take().expect("stdin");
+            let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+            let frames = concat!(
+                "[]\n",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[]}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"system_summary","arguments":[]}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
+                "\n"
+            );
+            stdin.write_all(frames.as_bytes()).await.expect("write");
+            stdin.shutdown().await.expect("close stdin");
+
+            let mut lines = Vec::new();
+            let mut line = String::new();
+            while stdout.read_line(&mut line).await.expect("read") > 0 {
+                lines.push(serde_json::from_str::<Value>(line.trim()).expect("json"));
+                line.clear();
+            }
+            assert_eq!(lines.len(), 4, "server {rel} crashed on malformed input");
+            assert_eq!(lines[0]["error"]["code"], -32600);
+            assert_eq!(lines[1]["error"]["code"], -32602);
+            assert!(lines[2]["result"]["isError"] == true || lines[2]["error"]["code"] == -32601);
+            assert!(lines[3]["result"]["tools"].is_array());
+            let _ = child.wait().await;
+        }
+    }
 }
