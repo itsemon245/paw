@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Workspace Before Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag format
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || [[ "${TAG}" == *..* ]]; then
+            echo "error: invalid release tag '${TAG}' (expected semver like v0.1.0 or v0.1.0-rc1)" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full verification gate
+        run: |
+          make verify
+          cargo clippy -p paw-daemon --no-default-features --all-targets -- -D warnings
+          cargo test -p paw-daemon --no-default-features
+
+  build:
+    name: Build Linux Binaries (${{ matrix.target }})
+    needs: verify
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bin paw --bin pawd --bin paw-node
+
+      - name: Package release archive & SHA-256
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="dist/paw-${TAG}-${TARGET}"
+          mkdir -p "${stage}/deploy" "${stage}/mcp-servers/homelab-health" "${stage}/mcp-servers/github-monitor"
+
+          strip target/release/paw target/release/pawd target/release/paw-node
+          install -m 0755 target/release/paw "${stage}/paw"
+          install -m 0755 target/release/pawd "${stage}/pawd"
+          install -m 0755 target/release/paw-node "${stage}/paw-node"
+          install -m 0644 config.example.toml "${stage}/config.example.toml"
+          install -m 0644 deploy/pawd.service "${stage}/deploy/pawd.service"
+          install -m 0755 deploy/rollout.sh "${stage}/deploy/rollout.sh"
+          install -m 0644 mcp-servers/README.md "${stage}/mcp-servers/README.md"
+          install -m 0755 mcp-servers/homelab-health/server.py "${stage}/mcp-servers/homelab-health/server.py"
+          install -m 0755 mcp-servers/github-monitor/server.py "${stage}/mcp-servers/github-monitor/server.py"
+
+          archive="paw-${TAG}-${TARGET}.tar.gz"
+          tar -C dist -czf "dist/${archive}" "paw-${TAG}-${TARGET}"
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          rm -rf "${stage}"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          args=(
+            release create "${TAG}"
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            --title "paw ${TAG}"
+            --verify-tag
+            --generate-notes
+          )
+          if [[ "${TAG}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"
