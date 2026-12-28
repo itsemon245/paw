@@ -12,5 +12,14 @@ description = "Synthetic dummy tokens inside redactor/config unit tests."
 condition = "AND"
 paths = ['''^crates/paw-core/src/(redact|config)\.rs$''']
 regexes = [
-  '''^(?:987654:ABC-secret-token-xyz|sk-ant-api03-1234567890abcdef|xoxb-111222333444-abcdef|eyJhbGciOiJIUzI1NiJ9\.payload)$''',
+  '''^(?:987654:ABC-secret-token-xyz|sk-ant-api03-1234567890abcdef|xoxb-111222333444-abcdef|eyJhbGciOiJIUzI1NiJ9\.payload|fedcba9876543210)$''',
 ]
+
+[[allowlists]]
+description = "RFC 6455 example Sec-WebSocket-Key used in gateway WebSocket unit tests."
+condition = "AND"
+paths = ['''^crates/paw-daemon/src/gateway\.rs$''']
+regexes = [
+  '''^dGhlIHNhbXBsZSBub25jZQ==$''',
+]
+
