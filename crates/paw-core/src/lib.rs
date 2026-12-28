@@ -7,9 +7,9 @@ pub mod redact;
 pub mod types;
 
 pub use config::{
-    BrainBackendConfig, BrainsConfig, ConfigError, DiscordChannelConfig, GatewayConfig,
-    MatrixChannelConfig, McpPluginConfig, NodesConfig, PawConfig, PluginsConfig, PolicyConfig,
-    TelegramChannelConfig,
+    BrainBackendConfig, BrainsConfig, ConfigError, DEFAULT_CONFIG_PATH, DEFAULT_ENV_PATH,
+    DiscordChannelConfig, GatewayConfig, MatrixChannelConfig, McpPluginConfig, NodesConfig,
+    PawConfig, PluginsConfig, PolicyConfig, TelegramChannelConfig, load_env_file, parse_env_file,
 };
 pub use hash::canonical_args_hash;
 pub use ipc::{DaemonStatus, IpcRequest, IpcResponse, MemoryHitSummary, expand_tilde};

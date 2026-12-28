@@ -304,15 +304,38 @@ pub struct McpPluginConfig {
     pub tool_overrides: BTreeMap<String, RiskTier>,
 }
 
+/// Default user configuration file path (`~/.config/paw/config.toml`).
+pub const DEFAULT_CONFIG_PATH: &str = "~/.config/paw/config.toml";
+/// Default user secret environment file path (`~/.config/paw/pawd.env`).
+pub const DEFAULT_ENV_PATH: &str = "~/.config/paw/pawd.env";
+
 impl PawConfig {
     /// Load, interpolate `${ENV_VAR}` secrets, and validate a configuration file.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::load_from_path_with_env(path, None)
+    }
+
+    /// Load a configuration file while resolving `${ENV_VAR}` placeholders from the current
+    /// process environment first, falling back to an optional `pawd.env` file.
+    pub fn load_from_path_with_env(
+        path: impl AsRef<Path>,
+        env_file: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::parse_and_resolve(&raw, |var| std::env::var(var).ok())
+        let file_env = match env_file {
+            Some(env_path) => load_env_file(env_path)?,
+            None => BTreeMap::new(),
+        };
+        Self::parse_and_resolve(&raw, |var| {
+            std::env::var(var)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| file_env.get(var).cloned())
+        })
     }
 
     /// Parse TOML text and resolve secret env placeholders using a custom lookup function.
@@ -865,6 +888,71 @@ fn default_mcp_max_risk_tier() -> RiskTier {
     RiskTier::Tier2ExternalEffect
 }
 
+/// Parse a `KEY=VALUE` environment file (ignoring comments/blank lines, supporting optional
+/// `export` prefixes and matching single/double quotes).
+pub fn parse_env_file(raw: &str) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(trimmed, str::trim);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let valid_key = key
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid_key {
+            continue;
+        }
+        let val = value.trim();
+        let unquoted = if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        vars.insert(key.to_owned(), unquoted.to_owned());
+    }
+    vars
+}
+
+/// Load a `pawd.env` file safely (returns an empty map if absent; rejects symlinks).
+pub fn load_env_file(path: &Path) -> Result<BTreeMap<String, String>, ConfigError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ConfigError::Validation {
+                    field: "env_file".into(),
+                    reason: format!("refusing to read symlinked env file `{}`", path.display()),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(parse_env_file(&raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1086,5 +1174,62 @@ channel_id = "67890"
 api_base = "http://127.0.0.1:8080/api/v10"
 "#;
         assert!(PawConfig::parse_and_resolve(loopback, |_| None).is_ok());
+    }
+
+    #[test]
+    fn env_file_parses_quotes_comments_and_resolves_config_without_mutating_process_env() {
+        let parsed = parse_env_file(
+            "# comment\n\nPAW_GATEWAY_TOKEN=\"0123456789abcdef\"\nexport PAW_NODE_TOKEN='fedcba9876543210'\nPLAIN=value\n",
+        );
+        assert_eq!(
+            parsed.get("PAW_GATEWAY_TOKEN").map(String::as_str),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            parsed.get("PAW_NODE_TOKEN").map(String::as_str),
+            Some("fedcba9876543210")
+        );
+        assert_eq!(parsed.get("PLAIN").map(String::as_str), Some("value"));
+
+        let tmp = std::env::temp_dir().join(format!("paw-env-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let cfg_path = tmp.join("config.toml");
+        let env_path = tmp.join("pawd.env");
+        fs::write(
+            &cfg_path,
+            "[gateway]\nenabled = true\nbind_addr = \"127.0.0.1:8787\"\nauth_token = \"${PAW_TEST_GW_TOK}\"\n",
+        )
+        .expect("write cfg");
+        fs::write(&env_path, "PAW_TEST_GW_TOK=super-secret-env-token-1234\n").expect("write env");
+
+        let cfg = PawConfig::load_from_path_with_env(&cfg_path, Some(&env_path)).expect("load");
+        assert_eq!(cfg.gateway.auth_token, "super-secret-env-token-1234");
+        assert!(
+            cfg.collect_secrets()
+                .contains(&"super-secret-env-token-1234".to_owned())
+        );
+
+        // Missing env file returns empty map cleanly; invalid keys are ignored.
+        assert!(
+            load_env_file(&tmp.join("missing.env"))
+                .expect("missing")
+                .is_empty()
+        );
+        let tab_parsed = parse_env_file("export\tGOOD_KEY=ok\n1BAD=nope\n");
+        assert_eq!(tab_parsed.get("GOOD_KEY").map(String::as_str), Some("ok"));
+        assert!(!tab_parsed.contains_key("1BAD"));
+
+        // Symlinked env files are rejected.
+        #[cfg(unix)]
+        {
+            let link_path = tmp.join("link.env");
+            std::os::unix::fs::symlink(&env_path, &link_path).expect("symlink");
+            assert!(matches!(
+                load_env_file(&link_path).unwrap_err(),
+                ConfigError::Validation { .. }
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
