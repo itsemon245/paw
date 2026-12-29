@@ -1,0 +1,207 @@
+name: Canary Pre-Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'CHECKLIST.md'
+      - 'CHANGELOG.md'
+      - 'zensical.toml'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary-release
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify Workspace Before Canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      short_sha: ${{ steps.version.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve canary tag from Cargo.toml
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          print(data["workspace"]["package"]["version"])
+          PY
+          )
+          tag="v${version}-canary"
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-canary$ ]]; then
+            echo "error: unexpected canary tag '${tag}'" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full verification gate
+        run: |
+          make verify
+          cargo clippy -p paw-daemon --no-default-features --all-targets -- -D warnings
+          cargo test -p paw-daemon --no-default-features
+
+  build:
+    name: Build Canary Binaries (${{ matrix.target }})
+    needs: verify
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: canary-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bin paw --bin pawd --bin paw-node
+
+      - name: Package canary archive & SHA-256
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="dist/paw-${TAG}-${TARGET}"
+          mkdir -p "${stage}/deploy" "${stage}/mcp-servers/homelab-health" "${stage}/mcp-servers/github-monitor"
+
+          strip target/release/paw target/release/pawd target/release/paw-node
+          install -m 0755 target/release/paw "${stage}/paw"
+          install -m 0755 target/release/pawd "${stage}/pawd"
+          install -m 0755 target/release/paw-node "${stage}/paw-node"
+          install -m 0644 config.example.toml "${stage}/config.example.toml"
+          install -m 0644 deploy/pawd.service "${stage}/deploy/pawd.service"
+          install -m 0755 deploy/rollout.sh "${stage}/deploy/rollout.sh"
+          install -m 0644 mcp-servers/README.md "${stage}/mcp-servers/README.md"
+          install -m 0755 mcp-servers/homelab-health/server.py "${stage}/mcp-servers/homelab-health/server.py"
+          install -m 0755 mcp-servers/github-monitor/server.py "${stage}/mcp-servers/github-monitor/server.py"
+
+          archive="paw-${TAG}-${TARGET}.tar.gz"
+          tar -C dist -czf "dist/${archive}" "paw-${TAG}-${TARGET}"
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          rm -rf "${stage}"
+
+      - name: Upload canary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish Rolling Canary Pre-Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Download all canary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
+      - name: Generate changelog since last release tag
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          SHORT_SHA: ${{ needs.verify.outputs.short_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prev_tag=$(git tag --list 'v*' --sort=-creatordate | grep -v -- '-canary$' | head -n 1 || true)
+          {
+            echo "Rolling pre-release built automatically from \`main\` (\`${SHORT_SHA}\`)."
+            echo ""
+            echo "### Install"
+            echo '```bash'
+            echo "curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/${REPO}/main/install.sh | PAW_VERSION=${TAG} sh"
+            echo '```'
+            echo ""
+            if [[ -n "${prev_tag}" ]]; then
+              echo "### Changes since \`${prev_tag}\`"
+              git log "${prev_tag}..HEAD" --no-merges --pretty=format:'- %s (`%h`)'
+            else
+              echo "### Recent Changes"
+              git log -n 25 --no-merges --pretty=format:'- %s (`%h`)'
+            fi
+            echo ""
+          } > dist/NOTES.md
+
+      - name: Move rolling canary tag and publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git tag -f "${TAG}" HEAD
+          git push --force origin "refs/tags/${TAG}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release edit "${TAG}" \
+              --title "paw ${TAG} (rolling main)" \
+              --notes-file dist/NOTES.md \
+              --prerelease
+          else
+            gh release create "${TAG}" \
+              dist/*.tar.gz \
+              dist/SHA256SUMS.txt \
+              --title "paw ${TAG} (rolling main)" \
+              --notes-file dist/NOTES.md \
+              --verify-tag \
+              --prerelease
+          fi
