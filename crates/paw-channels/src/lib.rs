@@ -34,6 +34,13 @@ pub trait UiSurface: Send + Sync {
     async fn send_notification(&self, title: &str, body: &str) -> Result<(), ChannelError>;
     async fn upsert_job_card(&self, job: &Job, detail: &str) -> Result<(), ChannelError>;
     async fn send_approval_card(&self, req: &ApprovalRequest) -> Result<(), ChannelError>;
+    async fn resolve_approval_card(
+        &self,
+        _approval_id: uuid::Uuid,
+        _decision_label: &str,
+    ) -> Result<(), ChannelError> {
+        Ok(())
+    }
 }
 
 /// Multi-surface fan-out hub coordinating redacted notifications, live job cards, and approvals.
@@ -99,6 +106,23 @@ impl ChannelHub {
             }
         }
     }
+
+    pub async fn broadcast_approval_resolved(&self, approval_id: uuid::Uuid, decision_label: &str) {
+        let scrubbed_decision = self.redactor.redact(decision_label);
+        for surface in &self.surfaces {
+            if let Err(err) = surface
+                .resolve_approval_card(approval_id, &scrubbed_decision)
+                .await
+            {
+                warn!(
+                    surface = surface.name(),
+                    approval_id = %approval_id,
+                    error = %err,
+                    "approval card resolution update failed"
+                );
+            }
+        }
+    }
 }
 
 pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -127,6 +151,14 @@ impl BoundedCardMap {
         }
         self.order.push_back(key);
         self.map.insert(key, value);
+    }
+
+    pub(crate) fn remove(&mut self, key: &uuid::Uuid) -> Option<String> {
+        let removed = self.map.remove(key);
+        if removed.is_some() {
+            self.order.retain(|existing| existing != key);
+        }
+        removed
     }
 }
 

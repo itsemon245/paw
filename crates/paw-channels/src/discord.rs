@@ -250,7 +250,12 @@ impl UiSurface for DiscordSurface {
     }
 
     async fn send_notification(&self, title: &str, body: &str) -> Result<(), ChannelError> {
-        let text = format!("**[{title}]**\n{body}");
+        let trimmed_title = title.trim();
+        let text = if trimmed_title.is_empty() {
+            body.to_owned()
+        } else {
+            format!("**[{trimmed_title}]**\n{body}")
+        };
         let _ = self.send_message(&text).await?;
         Ok(())
     }
@@ -515,6 +520,24 @@ mod tests {
         assert!(surface.send_notification("t", "b").await.is_err());
         assert!(surface.seed_cursor().await.is_err());
         assert!(surface.send_notification("t", "b").await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discord_send_notification_omits_empty_title_prefix() {
+        let (base, recorded, server) =
+            spawn_mock_discord(vec![("200 OK", vec![], r#"{"id":"1010"}"#.into())]).await;
+        let surface = DiscordSurface::new("tok", "111", "999", base, Redactor::default());
+
+        surface
+            .send_notification("   ", "Full reply body")
+            .await
+            .expect("send notification");
+
+        let reqs = recorded.lock().await;
+        let post_body = reqs[0].split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(post_body).expect("json body");
+        assert_eq!(parsed["content"], "Full reply body");
         server.abort();
     }
 }
