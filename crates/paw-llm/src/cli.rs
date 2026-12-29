@@ -7,15 +7,17 @@ use async_trait::async_trait;
 use paw_core::ToolSpec;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::{
     BrainBackend, BrainError, BrainRequest, BrainResponse, MessageRole, ProposedToolCall,
-    UsageStats,
+    StreamCallback, UsageStats,
 };
 
 const TOOL_CALL_FENCE_OPEN: &str = "```paw-tool-call";
 const TOOL_CALL_FENCE_CLOSE: &str = "```";
+const MAX_CLI_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Executor backed by the local Antigravity CLI (`agy`).
 pub struct CliAgyBackend {
@@ -41,15 +43,24 @@ impl BrainBackend for CliAgyBackend {
     }
 
     async fn complete(&self, request: &BrainRequest) -> Result<BrainResponse, BrainError> {
+        self.complete_streaming(request, None).await
+    }
+
+    async fn complete_streaming(
+        &self,
+        request: &BrainRequest,
+        on_chunk: Option<StreamCallback>,
+    ) -> Result<BrainResponse, BrainError> {
         let prompt = render_cli_prompt(request);
         let timeout = request.timeout_override.unwrap_or(self.timeout);
         let args = vec!["--prompt".to_owned(), prompt];
-        let output = run_cli_subprocess(
+        let output = run_cli_subprocess_streaming(
             &self.name,
             &self.command,
             &args,
             request.working_dir.as_deref(),
             timeout,
+            on_chunk,
         )
         .await?;
 
@@ -306,6 +317,36 @@ async fn run_cli_subprocess(
     working_dir: Option<&Path>,
     timeout: Duration,
 ) -> Result<CliOutput, BrainError> {
+    run_cli_subprocess_streaming(backend_name, command, args, working_dir, timeout, None).await
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+    }
+    Ok(out)
+}
+
+async fn run_cli_subprocess_streaming(
+    backend_name: &str,
+    command: &str,
+    args: &[String],
+    working_dir: Option<&Path>,
+    timeout: Duration,
+    on_chunk: Option<StreamCallback>,
+) -> Result<CliOutput, BrainError> {
     let mut cmd = Command::new(command);
     for (key, _) in std::env::vars() {
         if key.starts_with("PAW_") {
@@ -322,50 +363,120 @@ async fn run_cli_subprocess(
     }
 
     let started = Instant::now();
-    let child = cmd.spawn().map_err(|err| BrainError::Unavailable {
+    let mut child = cmd.spawn().map_err(|err| BrainError::Unavailable {
         backend: backend_name.to_owned(),
         detail: format!("failed to spawn `{command}`: {err}"),
     })?;
 
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| BrainError::Timeout {
-            backend: backend_name.to_owned(),
-            timeout_secs: timeout.as_secs(),
-        })?
-        .map_err(|err| BrainError::Unavailable {
+    let stdout_pipe = child.stdout.take().ok_or_else(|| BrainError::Unavailable {
+        backend: backend_name.to_owned(),
+        detail: format!("missing stdout pipe for `{command}`"),
+    })?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| BrainError::Unavailable {
+        backend: backend_name.to_owned(),
+        detail: format!("missing stderr pipe for `{command}`"),
+    })?;
+
+    let (status, stdout, stderr) = tokio::time::timeout(timeout, async {
+        let stderr_task = tokio::spawn(read_bounded_stream(stderr_pipe, MAX_CLI_OUTPUT_BYTES));
+        let mut reader = BufReader::new(stdout_pipe);
+        let mut stdout_bytes = Vec::new();
+        let mut line_buf = Vec::new();
+        let mut suppress_stream = false;
+
+        loop {
+            line_buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut line_buf)
+                .await
+                .map_err(|err| BrainError::Unavailable {
+                    backend: backend_name.to_owned(),
+                    detail: format!("failed reading stdout from `{command}`: {err}"),
+                })?;
+            if n == 0 {
+                break;
+            }
+            let remaining = MAX_CLI_OUTPUT_BYTES.saturating_sub(stdout_bytes.len());
+            if remaining > 0 {
+                stdout_bytes.extend_from_slice(&line_buf[..n.min(remaining)]);
+            }
+            if !suppress_stream {
+                let text_chunk = String::from_utf8_lossy(&line_buf);
+                if text_chunk.trim() == TOOL_CALL_FENCE_OPEN {
+                    suppress_stream = true;
+                } else if let Some(cb) = &on_chunk {
+                    cb(&text_chunk);
+                }
+            }
+        }
+
+        let status = child.wait().await.map_err(|err| BrainError::Unavailable {
             backend: backend_name.to_owned(),
             detail: format!("failed waiting for `{command}`: {err}"),
         })?;
+        let stderr_bytes = stderr_task
+            .await
+            .map_err(|err| BrainError::Unavailable {
+                backend: backend_name.to_owned(),
+                detail: format!("stderr reader task failed for `{command}`: {err}"),
+            })?
+            .map_err(|err| BrainError::Unavailable {
+                backend: backend_name.to_owned(),
+                detail: format!("failed reading stderr from `{command}`: {err}"),
+            })?;
+
+        Ok::<_, BrainError>((
+            status,
+            String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        ))
+    })
+    .await
+    .map_err(|_| BrainError::Timeout {
+        backend: backend_name.to_owned(),
+        timeout_secs: timeout.as_secs(),
+    })??;
 
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    if !output.status.success() {
-        let combined = format!("{stderr} {stdout}").to_ascii_lowercase();
-        if combined.contains("rate limit") || combined.contains("429") {
-            return Err(BrainError::RateLimited {
-                backend: backend_name.to_owned(),
-                detail: stderr.trim().to_owned(),
-            });
-        }
-        if combined.contains("quota")
-            || combined.contains("credit")
-            || combined.contains("limit reached")
-        {
-            return Err(BrainError::QuotaExceeded {
-                backend: backend_name.to_owned(),
-                detail: stderr.trim().to_owned(),
-            });
-        }
-        return Err(BrainError::Unavailable {
-            backend: backend_name.to_owned(),
-            detail: format!("exit status {:?}: {}", output.status.code(), stderr.trim()),
-        });
+    if !status.success() {
+        return Err(classify_cli_failure(
+            backend_name,
+            status.code(),
+            &stdout,
+            &stderr,
+        ));
     }
 
     Ok(CliOutput { stdout, latency_ms })
+}
+
+fn classify_cli_failure(
+    backend_name: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> BrainError {
+    let combined = format!("{stderr} {stdout}").to_ascii_lowercase();
+    if combined.contains("rate limit") || combined.contains("429") {
+        return BrainError::RateLimited {
+            backend: backend_name.to_owned(),
+            detail: stderr.trim().to_owned(),
+        };
+    }
+    if combined.contains("quota")
+        || combined.contains("credit")
+        || combined.contains("limit reached")
+    {
+        return BrainError::QuotaExceeded {
+            backend: backend_name.to_owned(),
+            detail: stderr.trim().to_owned(),
+        };
+    }
+    BrainError::Unavailable {
+        backend: backend_name.to_owned(),
+        detail: format!("exit status {exit_code:?}: {}", stderr.trim()),
+    }
 }
 
 #[cfg(test)]
@@ -637,5 +748,46 @@ mod tests {
         .expect("should fail");
         assert!(matches!(err, BrainError::QuotaExceeded { .. }));
         assert!(err.should_fallback());
+    }
+
+    #[tokio::test]
+    async fn cli_agy_complete_streaming_emits_chunks_and_suppresses_tool_fence() {
+        let stub = TempStubScript::new(
+            r#"printf '%s\n' 'First streamed line.' 'Second streamed line.' '```paw-tool-call' '{"name":"worktree.stage","arguments":{"repo_path":"/repo","branch":"feat/stream"}}' '```'"#,
+        );
+        let agy = CliAgyBackend::new("agy".into(), stub.command(), Duration::from_secs(5));
+        let req = BrainRequest {
+            profile: "balanced".into(),
+            system_prompt: None,
+            messages: vec![ChatMessage::user("Stream output")],
+            tools: sample_tools(),
+            working_dir: None,
+            timeout_override: None,
+        };
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = std::sync::Arc::clone(&seen);
+        let callback: crate::StreamCallback = std::sync::Arc::new(move |chunk: &str| {
+            seen_clone.lock().expect("lock").push(chunk.to_owned());
+        });
+
+        let resp = agy
+            .complete_streaming(&req, Some(callback))
+            .await
+            .expect("agy streaming complete");
+
+        let chunks = seen.lock().expect("lock").clone();
+        assert_eq!(chunks.len(), 2, "expected 2 prose chunks, got {chunks:?}");
+        assert_eq!(chunks[0], "First streamed line.\n");
+        assert_eq!(chunks[1], "Second streamed line.\n");
+        assert!(
+            !chunks
+                .iter()
+                .any(|c| c.contains("paw-tool-call") || c.contains("worktree.stage")),
+            "tool call JSON must not be streamed to user: {chunks:?}"
+        );
+        assert_eq!(resp.text, "First streamed line.\nSecond streamed line.");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "worktree.stage");
     }
 }

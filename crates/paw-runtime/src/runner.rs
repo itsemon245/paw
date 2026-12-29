@@ -8,6 +8,7 @@ use paw_core::{
 };
 use paw_llm::{
     BrainError, BrainRequest, BrainResponse, BrainRouter, ChatMessage, ProposedToolCall,
+    StreamCallback,
 };
 use paw_policy::{AuthorizationContext, BudgetSnapshot, PolicyDecision, PolicyEngine};
 use paw_store::{Store, StoreError};
@@ -127,6 +128,19 @@ impl JobRunner {
         initial_prompt: &str,
         now: DateTime<Utc>,
     ) -> Result<JobRunOutcome, JobRunnerError> {
+        self.run_job_with_stream(job_id, profile, initial_prompt, now, None)
+            .await
+    }
+
+    /// Execute a job while optionally forwarding incremental brain output chunks to `on_chunk`.
+    pub async fn run_job_with_stream(
+        &self,
+        job_id: Uuid,
+        profile: &str,
+        initial_prompt: &str,
+        now: DateTime<Utc>,
+        on_chunk: Option<StreamCallback>,
+    ) -> Result<JobRunOutcome, JobRunnerError> {
         let (mut job, steering_notes) = {
             let store = self.store.lock().await;
             let loaded = store
@@ -160,14 +174,17 @@ impl JobRunner {
 
             let response = self
                 .brain
-                .complete(&BrainRequest {
-                    profile: profile.to_owned(),
-                    system_prompt: None,
-                    messages: messages.clone(),
-                    tools: tool_specs.clone(),
-                    working_dir: None,
-                    timeout_override: None,
-                })
+                .complete_streaming(
+                    &BrainRequest {
+                        profile: profile.to_owned(),
+                        system_prompt: None,
+                        messages: messages.clone(),
+                        tools: tool_specs.clone(),
+                        working_dir: None,
+                        timeout_override: None,
+                    },
+                    on_chunk.clone(),
+                )
                 .await?;
 
             if response.tool_calls.is_empty() {
@@ -985,6 +1002,77 @@ mod tests {
         assert_eq!(
             guard.list_job_steps(job.id).expect("list steps"),
             Vec::<JobStep>::new()
+        );
+    }
+
+    struct StreamingStubBrain {
+        chunks: Vec<String>,
+    }
+
+    #[async_trait]
+    impl BrainBackend for StreamingStubBrain {
+        fn name(&self) -> &'static str {
+            "streaming_stub"
+        }
+
+        async fn complete(&self, _req: &BrainRequest) -> Result<BrainResponse, BrainError> {
+            self.complete_streaming(_req, None).await
+        }
+
+        async fn complete_streaming(
+            &self,
+            _req: &BrainRequest,
+            on_chunk: Option<paw_llm::StreamCallback>,
+        ) -> Result<BrainResponse, BrainError> {
+            if let Some(cb) = &on_chunk {
+                for chunk in &self.chunks {
+                    cb(chunk);
+                }
+            }
+            Ok(BrainResponse {
+                backend_used: "streaming_stub".into(),
+                text: self.chunks.concat(),
+                tool_calls: Vec::new(),
+                usage: UsageStats::default(),
+                cost_usd: 0.0,
+                latency_ms: 4,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_job_with_stream_forwards_chunks_from_brain_backend() {
+        let store = Arc::new(Mutex::new(
+            Store::open_in_memory(Redactor::default()).expect("store"),
+        ));
+        let policy = Arc::new(PolicyEngine::default());
+        let brain = build_single_brain_router(Arc::new(StreamingStubBrain {
+            chunks: vec!["Alpha ".into(), "Beta".into()],
+        }));
+        let runner = JobRunner::new(Arc::clone(&store), policy, brain);
+
+        let now = fixed_now();
+        let job = Job::new("stream test", TrustLevel::OwnerDirect);
+        store.lock().await.create_job(&job).expect("create job");
+
+        let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let received_clone = Arc::clone(&received);
+        let cb: paw_llm::StreamCallback = Arc::new(move |chunk: &str| {
+            received_clone.lock().expect("lock").push(chunk.to_owned());
+        });
+
+        let outcome = runner
+            .run_job_with_stream(job.id, "fast", "say alpha beta", now, Some(cb))
+            .await
+            .expect("run_job_with_stream");
+
+        assert!(matches!(
+            outcome,
+            JobRunOutcome::Completed { ref final_text, .. } if final_text == "Alpha Beta"
+        ));
+        assert_eq!(
+            *received.lock().expect("lock"),
+            vec!["Alpha ".to_owned(), "Beta".to_owned()]
         );
     }
 }

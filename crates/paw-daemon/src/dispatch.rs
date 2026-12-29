@@ -1,14 +1,19 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use paw_channels::{ChannelHub, DiscordSurface, MatrixSurface, OwnerCommand, TelegramSurface};
 use paw_core::{ApprovalDecision, Job, JobStatus, ProgressSink, Redactor, TrustLevel};
 use paw_plugins::{BuiltinHandles, SlackEventAction};
-use paw_runtime::{JobRunOutcome, ProposedToolCall, Runtime};
+use paw_runtime::{JobRunOutcome, ProposedToolCall, Runtime, StreamCallback};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 use uuid::Uuid;
+
+// Rate-limit live streaming job card edits to respect Telegram editMessageText limits.
+const STREAM_CARD_UPDATE_INTERVAL: Duration = Duration::from_millis(1200);
+const MAX_STREAM_PREVIEW_CHARS: usize = 400;
+const MAX_STREAM_BUFFER_BYTES: usize = 8192;
 
 /// Shared daemon services coordinating runtime execution, multi-surface channels, and plugins.
 pub struct DaemonContext {
@@ -81,6 +86,7 @@ impl DaemonContext {
                 }
             }
             OwnerCommand::Prompt { text } => {
+                self.hub.broadcast_typing().await;
                 match self
                     .submit_and_spawn_job(&text, None, TrustLevel::OwnerDirect)
                     .await
@@ -136,7 +142,38 @@ impl DaemonContext {
 
     async fn drive_job(&self, job_id: Uuid, profile: &str, prompt: &str) {
         let runner = self.build_job_runner().await;
-        match runner.run_job(job_id, profile, prompt, Utc::now()).await {
+        let preview_job = match self.runtime.store.lock().await.get_job(job_id) {
+            Ok(Some(mut job)) => {
+                job.status = JobStatus::Running;
+                Some(job)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                warn!(job_id = %job_id, error = %err, "failed loading job for streaming preview");
+                None
+            }
+        };
+
+        let (on_chunk, forwarder) = match preview_job {
+            Some(job) => {
+                let (cb, handle) =
+                    build_stream_preview_sink(Arc::clone(&self.hub), self.redactor.clone(), job);
+                (Some(cb), Some(handle))
+            }
+            None => (None, None),
+        };
+
+        let run_result = runner
+            .run_job_with_stream(job_id, profile, prompt, Utc::now(), on_chunk)
+            .await;
+
+        if let Some(handle) = forwarder
+            && let Err(err) = handle.await
+        {
+            warn!(job_id = %job_id, error = %err, "streaming preview forwarder task failed");
+        }
+
+        match run_result {
             Ok(outcome) => self.broadcast_outcome(outcome).await,
             Err(err) => {
                 warn!(job_id = %job_id, error = %err, "background job failed");
@@ -532,6 +569,83 @@ impl DaemonContext {
         )
         .await?)
     }
+}
+
+struct StreamPreviewState {
+    accumulated: String,
+    last_emit: Option<Instant>,
+    last_sent_preview: Option<String>,
+}
+
+impl StreamPreviewState {
+    fn push_chunk(&mut self, chunk: &str, now: Instant, redactor: &Redactor) -> Option<String> {
+        if self.accumulated.len() < MAX_STREAM_BUFFER_BYTES {
+            let remaining = MAX_STREAM_BUFFER_BYTES.saturating_sub(self.accumulated.len());
+            if chunk.len() <= remaining {
+                self.accumulated.push_str(chunk);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !chunk.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.accumulated.push_str(&chunk[..end]);
+            }
+        }
+        let due = self
+            .last_emit
+            .is_none_or(|prev| now.duration_since(prev) >= STREAM_CARD_UPDATE_INTERVAL);
+        if !due {
+            return None;
+        }
+        let trimmed = self.accumulated.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let redacted = redactor.redact(trimmed);
+        let preview = truncate_summary(&redacted, MAX_STREAM_PREVIEW_CHARS);
+        if self.last_sent_preview.as_deref() == Some(preview.as_str()) {
+            return None;
+        }
+        Some(preview)
+    }
+
+    fn record_emitted(&mut self, now: Instant, preview: String) {
+        self.last_emit = Some(now);
+        self.last_sent_preview = Some(preview);
+    }
+}
+
+fn build_stream_preview_sink(
+    hub: Arc<ChannelHub>,
+    redactor: Redactor,
+    job: Job,
+) -> (StreamCallback, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+    let forwarder = tokio::spawn(async move {
+        while let Some(preview) = rx.recv().await {
+            hub.broadcast_job_card(&job, &preview).await;
+        }
+    });
+
+    let state = std::sync::Mutex::new(StreamPreviewState {
+        accumulated: String::new(),
+        last_emit: None,
+        last_sent_preview: None,
+    });
+
+    let callback: StreamCallback = Arc::new(move |chunk: &str| {
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(preview) = guard.push_chunk(chunk, now, &redactor)
+            && tx.try_send(preview.clone()).is_ok()
+        {
+            guard.record_emitted(now, preview);
+        }
+    });
+
+    (callback, forwarder)
 }
 
 fn format_comma_list(items: &[String]) -> String {
@@ -934,6 +1048,11 @@ mod tests {
                 .lock()
                 .await
                 .push(format!("resolved:{approval_id}:{decision_label}"));
+            Ok(())
+        }
+
+        async fn send_typing(&self) -> Result<(), ChannelError> {
+            self.events.lock().await.push("typing".into());
             Ok(())
         }
     }
@@ -1640,5 +1759,175 @@ watched_channels = ["C_ENG"]
         assert!(status.contains("Profiles: balanced, fast"), "{status}");
         assert!(!status.contains('['), "{status}");
         assert!(!status.contains('"'), "{status}");
+    }
+
+    #[tokio::test]
+    async fn prompt_dispatch_broadcasts_typing_indicator() {
+        let mut runtime =
+            Runtime::new_in_memory(PawConfig::default(), Redactor::default()).expect("rt");
+        let mut backends: BTreeMap<String, Arc<dyn BrainBackend>> = BTreeMap::new();
+        backends.insert(
+            "stub".into(),
+            Arc::new(LongTextStubBrain {
+                reply: "hello back".into(),
+            }),
+        );
+        let mut profiles = BTreeMap::new();
+        profiles.insert("balanced".into(), vec!["stub".into()]);
+        runtime.brain = Arc::new(paw_llm::BrainRouter::from_parts(profiles, backends));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut hub = ChannelHub::new();
+        hub.register(Arc::new(RecordingSurface {
+            events: Arc::clone(&events),
+        }));
+        let ctx = Arc::new(DaemonContext {
+            runtime: Arc::new(runtime),
+            hub: Arc::new(hub),
+            builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
+            redactor: Redactor::default(),
+        });
+
+        let reply = ctx
+            .handle_owner_command(OwnerCommand::Prompt {
+                text: "check system".into(),
+            })
+            .await;
+        assert_eq!(reply, "");
+
+        let captured = events.lock().await;
+        assert!(
+            captured.iter().any(|e| e == "typing"),
+            "expected typing indicator event on prompt dispatch, got {captured:?}"
+        );
+    }
+
+    struct StreamingDaemonStubBrain {
+        chunks: Vec<String>,
+    }
+
+    #[async_trait]
+    impl BrainBackend for StreamingDaemonStubBrain {
+        fn name(&self) -> &'static str {
+            "stream_stub"
+        }
+
+        async fn complete(&self, _req: &BrainRequest) -> Result<BrainResponse, BrainError> {
+            self.complete_streaming(_req, None).await
+        }
+
+        async fn complete_streaming(
+            &self,
+            _req: &BrainRequest,
+            on_chunk: Option<paw_llm::StreamCallback>,
+        ) -> Result<BrainResponse, BrainError> {
+            if let Some(cb) = &on_chunk {
+                for chunk in &self.chunks {
+                    cb(chunk);
+                }
+            }
+            Ok(BrainResponse {
+                backend_used: "stream_stub".into(),
+                text: self.chunks.concat(),
+                tool_calls: Vec::new(),
+                usage: UsageStats::default(),
+                cost_usd: 0.0,
+                latency_ms: 2,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_job_streams_redacted_preview_chunks_to_job_card() {
+        let secret = "super-secret-stream-token";
+        let redactor = Redactor::new([secret.to_owned()]);
+        let mut runtime =
+            Runtime::new_in_memory(PawConfig::default(), redactor.clone()).expect("rt");
+        let mut backends: BTreeMap<String, Arc<dyn BrainBackend>> = BTreeMap::new();
+        backends.insert(
+            "stream_stub".into(),
+            Arc::new(StreamingDaemonStubBrain {
+                chunks: vec![
+                    format!("Analyzing token={secret} now...\n"),
+                    "Second line within throttle window.\n".into(),
+                ],
+            }),
+        );
+        let mut profiles = BTreeMap::new();
+        profiles.insert("balanced".into(), vec!["stream_stub".into()]);
+        runtime.brain = Arc::new(paw_llm::BrainRouter::from_parts(profiles, backends));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut hub = ChannelHub::with_redactor(redactor.clone());
+        hub.register(Arc::new(RecordingSurface {
+            events: Arc::clone(&events),
+        }));
+        let ctx = Arc::new(DaemonContext {
+            runtime: Arc::new(runtime),
+            hub: Arc::new(hub),
+            builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
+            redactor,
+        });
+
+        let job = Job::new("streaming preview test", TrustLevel::OwnerDirect);
+        ctx.runtime
+            .store
+            .lock()
+            .await
+            .create_job(&job)
+            .expect("create job");
+        ctx.drive_job(job.id, "balanced", "analyze").await;
+
+        let captured = events.lock().await;
+        let running_cards: Vec<&String> = captured
+            .iter()
+            .filter(|e| e.starts_with(&format!("job:{}:running:", job.id)))
+            .collect();
+        assert_eq!(
+            running_cards.len(),
+            1,
+            "expected throttled running card update, got {captured:?}"
+        );
+        assert!(running_cards[0].contains("Analyzing token=[REDACTED] now..."));
+        assert!(!running_cards[0].contains(secret));
+
+        let running_pos = captured
+            .iter()
+            .position(|e| e.starts_with(&format!("job:{}:running:", job.id)))
+            .expect("running card");
+        let completed_pos = captured
+            .iter()
+            .position(|e| e.starts_with(&format!("job:{}:completed:", job.id)))
+            .expect("completed card");
+        assert!(
+            running_pos < completed_pos,
+            "streaming preview card must arrive before final completed card: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn stream_preview_state_skips_unchanged_truncated_preview_after_interval() {
+        let mut state = StreamPreviewState {
+            accumulated: String::new(),
+            last_emit: None,
+            last_sent_preview: None,
+        };
+        let redactor = Redactor::default();
+        let t0 = Instant::now();
+        let long_chunk = "a".repeat(MAX_STREAM_PREVIEW_CHARS + 50);
+
+        let first = state
+            .push_chunk(&long_chunk, t0, &redactor)
+            .expect("initial long chunk should emit preview");
+        state.record_emitted(t0, first);
+
+        let t1 = t0 + STREAM_CARD_UPDATE_INTERVAL + Duration::from_secs(1);
+        let second = state.push_chunk("more trailing output", t1, &redactor);
+        assert!(
+            second.is_none(),
+            "unchanged truncated preview must not re-emit and trigger Telegram edit-unchanged spam"
+        );
     }
 }
