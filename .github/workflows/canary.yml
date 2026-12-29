@@ -93,7 +93,9 @@ jobs:
           key: canary-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --locked --bin paw --bin pawd --bin paw-node
+        run: |
+          cargo update --workspace --offline
+          cargo build --release --locked --bin paw --bin pawd --bin paw-node
 
       - name: Package canary archive & SHA-256
         env:
@@ -121,7 +123,7 @@ jobs:
           rm -rf "${stage}"
 
       - name: Upload canary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: canary-${{ matrix.target }}
           path: |
