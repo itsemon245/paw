@@ -354,4 +354,45 @@ mod tests {
         server_handle.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn run_prompt_redacts_secret_token_in_job_submitted_response() {
+        let sock_path =
+            std::env::temp_dir().join(format!("paw-ipc-redact-{}.sock", Uuid::new_v4()));
+        let listener = bind_socket(&sock_path).expect("bind socket");
+
+        let runtime = Arc::new(
+            Runtime::new_in_memory(PawConfig::default(), Redactor::default()).expect("rt"),
+        );
+        let ctx = Arc::new(DaemonContext {
+            runtime,
+            hub: Arc::new(ChannelHub::new()),
+            builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
+            redactor: Redactor::default(),
+        });
+        let server_handle = tokio::spawn(run_ipc_loop(listener, ctx));
+        let mut client = UnixStream::connect(&sock_path).await.expect("connect");
+
+        let secret = "sk-ant-api03-supersecret1234567890abcdef";
+        let submitted = send_recv(
+            &mut client,
+            &IpcRequest::RunPrompt {
+                prompt: format!("deploy using {secret} to staging"),
+                profile: None,
+            },
+        )
+        .await;
+        match submitted {
+            IpcResponse::JobSubmitted { job } => {
+                assert!(job.title.contains("[REDACTED]"), "title was: {}", job.title);
+                assert!(!job.title.contains(secret));
+                assert!(!job.title.contains("supersecret"));
+            }
+            other => panic!("expected JobSubmitted, got {other:?}"),
+        }
+
+        server_handle.abort();
+        let _ = fs::remove_file(&sock_path);
+    }
 }

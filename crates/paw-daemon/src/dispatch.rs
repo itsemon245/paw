@@ -85,7 +85,7 @@ impl DaemonContext {
                     .submit_and_spawn_job(&text, None, TrustLevel::OwnerDirect)
                     .await
                 {
-                    Ok(job) => format!("Queued job `{}`: {}", job.id, job.title),
+                    Ok(_) => String::new(),
                     Err(err) => format!("failed queuing prompt: {err}"),
                 }
             }
@@ -99,13 +99,15 @@ impl DaemonContext {
         profile: Option<String>,
         trust: TrustLevel,
     ) -> anyhow::Result<Job> {
-        let title: String = prompt.chars().take(72).collect();
+        // Redact before truncating so secrets spanning the 72-char boundary cannot leak partially.
+        let redacted_prompt = self.redactor.redact(prompt);
+        let title: String = redacted_prompt.chars().take(72).collect();
         let job = Job::new(title, trust);
         self.runtime.store.lock().await.create_job(&job)?;
 
         let selected_profile = profile.unwrap_or_else(|| "balanced".into());
         self.hub
-            .broadcast_job_card(&job, &format!("queued on profile `{selected_profile}`"))
+            .broadcast_job_card(&job, &format!("queued on profile {selected_profile}"))
             .await;
 
         info!(
@@ -165,6 +167,16 @@ impl DaemonContext {
             now,
         )?;
 
+        let decision_label = match decision {
+            ApprovalDecision::Approved => "Approved".to_owned(),
+            ApprovalDecision::Rejected { reason } => reason
+                .as_deref()
+                .map_or_else(|| "Rejected".to_owned(), |r| format!("Rejected ({r})")),
+        };
+        self.hub
+            .broadcast_approval_resolved(grant.id, &decision_label)
+            .await;
+
         match decision {
             ApprovalDecision::Approved => {
                 info!(
@@ -179,12 +191,12 @@ impl DaemonContext {
                         let summary = summarize_outcome(&outcome);
                         self.broadcast_outcome(outcome).await;
                         Ok(format!(
-                            "approved `{}` for `{}`: {summary}",
+                            "approved {} for {}: {summary}",
                             grant.id, grant.tool_name
                         ))
                     }
                     Err(paw_runtime::JobRunnerError::MissingPendingCall(_)) => Ok(format!(
-                        "approved `{}` for tool `{}`",
+                        "approved {} for tool {}",
                         grant.id, grant.tool_name
                     )),
                     Err(err) => {
@@ -211,8 +223,8 @@ impl DaemonContext {
                     .await
                 {
                     let detail = reason.as_deref().map_or_else(
-                        || format!("rejected approval `{}`", grant.id),
-                        |r| format!("rejected approval `{}`: {r}", grant.id),
+                        || format!("rejected approval {}", grant.id),
+                        |r| format!("rejected approval {}: {r}", grant.id),
                     );
                     self.hub.broadcast_job_card(&job, &detail).await;
                 }
@@ -223,7 +235,7 @@ impl DaemonContext {
                     "owner rejected tool call; cancelled job"
                 );
                 Ok(format!(
-                    "rejected `{}` for tool `{}`",
+                    "rejected {} for tool {}",
                     grant.id, grant.tool_name
                 ))
             }
@@ -252,17 +264,22 @@ impl DaemonContext {
     async fn broadcast_outcome(&self, outcome: JobRunOutcome) {
         match outcome {
             JobRunOutcome::Completed { job, final_text } => {
-                let detail = self.redactor.redact(&final_text);
-                self.hub.broadcast_job_card(&job, &detail).await;
+                let full_reply = self.redactor.redact(&final_text);
+                let card_summary = if full_reply.trim().is_empty() {
+                    "completed".to_owned()
+                } else {
+                    truncate_summary(&full_reply, 120)
+                };
+                self.hub.broadcast_job_card(&job, &card_summary).await;
+                if !full_reply.trim().is_empty() {
+                    self.hub.notify_all("", &full_reply).await;
+                }
             }
             JobRunOutcome::WaitingApproval { job, request, .. } => {
                 self.hub
                     .broadcast_job_card(
                         &job,
-                        &format!(
-                            "awaiting approval `{}` for `{}`",
-                            request.id, request.tool_name
-                        ),
+                        &format!("awaiting approval {} for {}", request.id, request.tool_name),
                     )
                     .await;
                 self.hub.broadcast_approval_card(&request).await;
@@ -305,8 +322,8 @@ impl DaemonContext {
                     job.trust.as_str(),
                     job.step_count
                 ),
-                Ok(None) => format!("Job `{id}` not found."),
-                Err(err) => format!("failed loading job `{id}`: {err}"),
+                Ok(None) => format!("Job {id} not found."),
+                Err(err) => format!("failed loading job {id}: {err}"),
             };
         }
         let schema_version = self.runtime.store.lock().await.schema_version();
@@ -318,11 +335,11 @@ impl DaemonContext {
             .map(|p| p.name.clone())
             .collect();
         format!(
-            "Node: {}\nSchema: v{schema_version}\nSurfaces: {:?}\nPlugins: {:?}\nProfiles: {:?}",
+            "Node: {}\nSchema: v{schema_version}\nSurfaces: {}\nPlugins: {}\nProfiles: {}",
             self.runtime.config.daemon.node_name,
-            self.hub.active_surface_names(),
-            plugins,
-            self.runtime.brain.profile_names()
+            format_comma_list(&self.hub.active_surface_names()),
+            format_comma_list(&plugins),
+            format_comma_list(&self.runtime.brain.profile_names()),
         )
     }
 
@@ -330,12 +347,12 @@ impl DaemonContext {
         let store = self.runtime.store.lock().await;
         let job = match store.get_job(job_id) {
             Ok(Some(j)) => j,
-            Ok(None) => return format!("Job `{job_id}` not found."),
-            Err(err) => return format!("failed reading job `{job_id}`: {err}"),
+            Ok(None) => return format!("Job {job_id} not found."),
+            Err(err) => return format!("failed reading job {job_id}: {err}"),
         };
         let steps = match store.list_job_steps(job_id) {
             Ok(s) => s,
-            Err(err) => return format!("failed reading steps for `{job_id}`: {err}"),
+            Err(err) => return format!("failed reading steps for {job_id}: {err}"),
         };
         drop(store);
 
@@ -391,9 +408,9 @@ impl DaemonContext {
 
     async fn cancel_job(&self, job_id: Uuid) -> String {
         match self.cancel_job_by_id(job_id).await {
-            Ok(true) => format!("Cancelled job `{job_id}`."),
-            Ok(false) => format!("Job `{job_id}` not found."),
-            Err(err) => format!("failed cancelling job `{job_id}`: {err}"),
+            Ok(true) => format!("Cancelled job {job_id}."),
+            Ok(false) => format!("Job {job_id} not found."),
+            Err(err) => format!("failed cancelling job {job_id}: {err}"),
         }
     }
 
@@ -401,11 +418,11 @@ impl DaemonContext {
         let store = self.runtime.store.lock().await;
         match store.get_job(job_id) {
             Ok(Some(_)) => match store.add_job_steering(job_id, message, Utc::now()) {
-                Ok(_) => format!("Recorded steering note for job `{job_id}`."),
+                Ok(_) => format!("Recorded steering note for job {job_id}."),
                 Err(err) => format!("failed recording steering note: {err}"),
             },
-            Ok(None) => format!("Job `{job_id}` not found."),
-            Err(err) => format!("failed loading job `{job_id}`: {err}"),
+            Ok(None) => format!("Job {job_id} not found."),
+            Err(err) => format!("failed loading job {job_id}: {err}"),
         }
     }
 
@@ -439,7 +456,7 @@ impl DaemonContext {
                 return format!("briefing denied: {reason}");
             }
             Ok(JobRunOutcome::WaitingApproval { request, .. }) => {
-                return format!("briefing awaiting approval `{}`", request.id);
+                return format!("briefing awaiting approval {}", request.id);
             }
             Err(err) => return format!("briefing failed: {err}"),
         };
@@ -517,11 +534,28 @@ impl DaemonContext {
     }
 }
 
+fn format_comma_list(items: &[String]) -> String {
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
 fn summarize_outcome(outcome: &JobRunOutcome) -> String {
     match outcome {
-        JobRunOutcome::Completed { final_text, .. } => final_text.chars().take(120).collect(),
+        JobRunOutcome::Completed { final_text, .. } => truncate_summary(final_text, 120),
         JobRunOutcome::WaitingApproval { request, .. } => {
-            format!("waiting for approval `{}`", request.id)
+            format!("waiting for approval {}", request.id)
         }
         JobRunOutcome::Denied { reason, .. } => format!("denied ({reason})"),
     }
@@ -549,7 +583,9 @@ pub async fn run_telegram_poll_loop(telegram: Arc<TelegramSurface>, ctx: Arc<Dae
                         warn!(error = %err, "failed answering Telegram callback query");
                     }
                     let reply = ctx.handle_owner_command(cmd).await;
-                    ctx.hub.notify_all("paw", &reply).await;
+                    if !reply.is_empty() {
+                        ctx.hub.notify_all("paw", &reply).await;
+                    }
                 }
             }
             Err(err) => {
@@ -586,7 +622,9 @@ async fn poll_discord_once(
             continue;
         };
         let reply = ctx.handle_owner_command(cmd).await;
-        ctx.hub.notify_all("paw", &reply).await;
+        if !reply.is_empty() {
+            ctx.hub.notify_all("paw", &reply).await;
+        }
     }
     Ok(())
 }
@@ -646,7 +684,9 @@ async fn sync_matrix_once(
             continue;
         };
         let reply = ctx.handle_owner_command(cmd).await;
-        ctx.hub.notify_all("paw", &reply).await;
+        if !reply.is_empty() {
+            ctx.hub.notify_all("paw", &reply).await;
+        }
     }
     Ok(())
 }
@@ -884,6 +924,18 @@ mod tests {
                 .push(format!("approval:{}:{}", req.id, req.tool_name));
             Ok(())
         }
+
+        async fn resolve_approval_card(
+            &self,
+            approval_id: Uuid,
+            decision_label: &str,
+        ) -> Result<(), ChannelError> {
+            self.events
+                .lock()
+                .await
+                .push(format!("resolved:{approval_id}:{decision_label}"));
+            Ok(())
+        }
     }
 
     struct Tier2StubBrain {
@@ -1116,6 +1168,20 @@ mod tests {
                 .await
                 .iter()
                 .any(|e| e.contains(&format!("job:{job3_id}:failed")))
+        );
+        assert!(
+            events
+                .lock()
+                .await
+                .iter()
+                .any(|e| e == &format!("resolved:{approval1}:Approved"))
+        );
+        assert!(
+            events
+                .lock()
+                .await
+                .iter()
+                .any(|e| e == &format!("resolved:{approval2}:Rejected (not now)"))
         );
     }
 
@@ -1409,5 +1475,170 @@ watched_channels = ["C_ENG"]
 
         dc_srv.abort();
         mx_srv.abort();
+    }
+
+    struct LongTextStubBrain {
+        reply: String,
+    }
+
+    #[async_trait]
+    impl BrainBackend for LongTextStubBrain {
+        fn name(&self) -> &'static str {
+            "long_stub"
+        }
+
+        async fn complete(&self, _req: &BrainRequest) -> Result<BrainResponse, BrainError> {
+            Ok(BrainResponse {
+                backend_used: "long_stub".into(),
+                text: self.reply.clone(),
+                tool_calls: Vec::new(),
+                usage: UsageStats::default(),
+                cost_usd: 0.0,
+                latency_ms: 1,
+            })
+        }
+    }
+
+    struct NamedSurface(&'static str);
+
+    #[async_trait]
+    impl UiSurface for NamedSurface {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        async fn send_notification(&self, _title: &str, _body: &str) -> Result<(), ChannelError> {
+            Ok(())
+        }
+
+        async fn upsert_job_card(&self, _job: &Job, _detail: &str) -> Result<(), ChannelError> {
+            Ok(())
+        }
+
+        async fn send_approval_card(&self, _req: &ApprovalRequest) -> Result<(), ChannelError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_job_delivers_full_reply_and_prompt_omits_duplicate_queued_reply() {
+        let mut runtime =
+            Runtime::new_in_memory(PawConfig::default(), Redactor::default()).expect("rt");
+        let long_reply = format!(
+            "Summary section: {} -- END_MARKER_260_CHARS",
+            "detailed analysis ".repeat(14)
+        );
+        assert!(long_reply.len() > 250);
+
+        let mut backends: BTreeMap<String, Arc<dyn BrainBackend>> = BTreeMap::new();
+        backends.insert(
+            "long_stub".into(),
+            Arc::new(LongTextStubBrain {
+                reply: long_reply.clone(),
+            }),
+        );
+        let mut profiles = BTreeMap::new();
+        profiles.insert("balanced".into(), vec!["long_stub".into()]);
+        runtime.brain = Arc::new(paw_llm::BrainRouter::from_parts(profiles, backends));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut hub = ChannelHub::new();
+        hub.register(Arc::new(RecordingSurface {
+            events: Arc::clone(&events),
+        }));
+        let ctx = Arc::new(DaemonContext {
+            runtime: Arc::new(runtime),
+            hub: Arc::new(hub),
+            builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
+            redactor: Redactor::default(),
+        });
+
+        let prompt_reply = ctx
+            .handle_owner_command(OwnerCommand::Prompt {
+                text: "explain architecture".into(),
+            })
+            .await;
+        assert!(
+            prompt_reply.is_empty(),
+            "prompt command should not emit duplicate queued text: {prompt_reply}"
+        );
+
+        let job = Job::new("long reply job", TrustLevel::OwnerDirect);
+        ctx.runtime
+            .store
+            .lock()
+            .await
+            .create_job(&job)
+            .expect("create job");
+        ctx.drive_job(job.id, "balanced", "give full answer").await;
+
+        let captured = events.lock().await;
+        let full_notification = captured
+            .iter()
+            .find(|e| e.starts_with("notify::"))
+            .expect("expected full reply notification");
+        assert!(
+            full_notification.contains("END_MARKER_260_CHARS"),
+            "full reply was truncated: {full_notification}"
+        );
+        assert!(full_notification.contains(&long_reply));
+    }
+
+    #[tokio::test]
+    async fn status_formats_lists_cleanly_without_rust_debug_syntax() {
+        let mut runtime =
+            Runtime::new_in_memory(PawConfig::default(), Redactor::default()).expect("rt");
+        let empty_ctx = Arc::new(DaemonContext {
+            runtime: Arc::new(
+                Runtime::new_in_memory(PawConfig::default(), Redactor::default()).expect("rt"),
+            ),
+            hub: Arc::new(ChannelHub::new()),
+            builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
+            redactor: Redactor::default(),
+        });
+        let empty_status = empty_ctx
+            .handle_owner_command(OwnerCommand::Status { job_id: None })
+            .await;
+        assert!(empty_status.contains("Surfaces: none"));
+        assert!(empty_status.contains("Plugins: none"));
+        assert!(!empty_status.contains('['));
+        assert!(!empty_status.contains('"'));
+
+        let tool: Arc<dyn Tool> = Arc::new(FakeBriefTool {
+            runs: Arc::new(AtomicUsize::new(0)),
+        });
+        runtime
+            .plugins
+            .register_native(&SingleToolPlugin {
+                name: "briefing",
+                tool,
+            })
+            .expect("register");
+        let mut profiles = BTreeMap::new();
+        profiles.insert("balanced".into(), vec!["stub".into()]);
+        profiles.insert("fast".into(), vec!["stub".into()]);
+        runtime.brain = Arc::new(paw_llm::BrainRouter::from_parts(profiles, BTreeMap::new()));
+
+        let mut hub = ChannelHub::new();
+        hub.register(Arc::new(NamedSurface("telegram")));
+        hub.register(Arc::new(NamedSurface("gateway")));
+        let ctx = Arc::new(DaemonContext {
+            runtime: Arc::new(runtime),
+            hub: Arc::new(hub),
+            builtins: Arc::new(BuiltinHandles::default()),
+            nodes: Arc::new(crate::nodes::NodeRegistry::new()),
+            redactor: Redactor::default(),
+        });
+
+        let status = ctx
+            .handle_owner_command(OwnerCommand::Status { job_id: None })
+            .await;
+        assert!(status.contains("Surfaces: telegram, gateway"), "{status}");
+        assert!(status.contains("Plugins: briefing"), "{status}");
+        assert!(status.contains("Profiles: balanced, fast"), "{status}");
+        assert!(!status.contains('['), "{status}");
+        assert!(!status.contains('"'), "{status}");
     }
 }

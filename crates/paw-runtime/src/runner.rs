@@ -6,7 +6,9 @@ use chrono::{DateTime, Duration, Utc};
 use paw_core::{
     ApprovalGrant, ApprovalRequest, AuditRecord, Job, JobStatus, JobStep, Tool, ToolSpec,
 };
-use paw_llm::{BrainError, BrainRequest, BrainRouter, ChatMessage, ProposedToolCall};
+use paw_llm::{
+    BrainError, BrainRequest, BrainResponse, BrainRouter, ChatMessage, ProposedToolCall,
+};
 use paw_policy::{AuthorizationContext, BudgetSnapshot, PolicyDecision, PolicyEngine};
 use paw_store::{Store, StoreError};
 use thiserror::Error;
@@ -29,6 +31,8 @@ pub enum JobRunnerError {
     #[error("failed encoding or decoding pending tool call for `{approval_id}`: {detail}")]
     InvalidPendingCall { approval_id: Uuid, detail: String },
 }
+
+const ASSISTANT_REPLY_STEP: &str = "assistant.reply";
 
 /// Outcome of driving a durable job through the policy-gated tool loop.
 #[derive(Debug, Clone)]
@@ -168,7 +172,7 @@ impl JobRunner {
 
             if response.tool_calls.is_empty() {
                 if !self
-                    .finalize_job_status(&mut job, JobStatus::Completed, now)
+                    .finalize_job_with_reply(&mut job, profile, &response, now)
                     .await?
                 {
                     return Ok(JobRunOutcome::Denied {
@@ -236,6 +240,50 @@ impl JobRunner {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Persist a non-empty final assistant reply (redacted by `Store`) and mark `job` `Completed`,
+    /// unless it was concurrently marked `Cancelled`.
+    async fn finalize_job_with_reply(
+        &self,
+        job: &mut Job,
+        profile: &str,
+        response: &BrainResponse,
+        now: DateTime<Utc>,
+    ) -> Result<bool, JobRunnerError> {
+        let mut store = self.store.lock().await;
+        if store
+            .get_job(job.id)?
+            .is_some_and(|current| current.status == JobStatus::Cancelled)
+        {
+            job.status = JobStatus::Cancelled;
+            return Ok(false);
+        }
+        if !response.text.trim().is_empty() {
+            let next_step = job.step_count.saturating_add(1);
+            let args_json = serde_json::json!({
+                "backend": response.backend_used,
+                "profile": profile,
+            })
+            .to_string();
+            let step = JobStep {
+                id: Uuid::new_v4(),
+                job_id: job.id,
+                step_index: next_step,
+                tool_name: ASSISTANT_REPLY_STEP.into(),
+                args_json,
+                output_summary: response.text.clone(),
+                cost_usd: response.cost_usd,
+                latency_ms: response.latency_ms,
+                created_at: now,
+            };
+            store.append_job_step(&step)?;
+            job.step_count = next_step;
+        }
+        store.update_job_status(job.id, JobStatus::Completed, now)?;
+        job.status = JobStatus::Completed;
+        job.updated_at = now;
+        Ok(true)
     }
 
     /// Transition `job` to `target` unless it was concurrently marked `Cancelled`.
@@ -516,7 +564,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use paw_core::{ApprovalDecision, PluginError, Redactor, RiskTier, TrustLevel};
-    use paw_llm::{BrainBackend, BrainResponse, UsageStats};
+    use paw_llm::{BrainBackend, UsageStats};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -769,5 +817,174 @@ mod tests {
             .expect("get")
             .expect("exists");
         assert_eq!(reloaded.status, JobStatus::Cancelled);
+    }
+
+    struct StaticReplyBrain {
+        text: String,
+        cost_usd: f64,
+        latency_ms: u64,
+        cancel_on_call: Option<(Arc<Mutex<Store>>, Uuid, DateTime<Utc>)>,
+    }
+
+    #[async_trait]
+    impl BrainBackend for StaticReplyBrain {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+
+        async fn complete(&self, _req: &BrainRequest) -> Result<BrainResponse, BrainError> {
+            if let Some((store, job_id, now)) = &self.cancel_on_call {
+                store
+                    .lock()
+                    .await
+                    .update_job_status(*job_id, JobStatus::Cancelled, *now)
+                    .expect("cancel during brain call");
+            }
+            Ok(BrainResponse {
+                backend_used: "stub".into(),
+                text: self.text.clone(),
+                tool_calls: Vec::new(),
+                usage: UsageStats::default(),
+                cost_usd: self.cost_usd,
+                latency_ms: self.latency_ms,
+            })
+        }
+    }
+
+    fn build_single_brain_router(backend: Arc<dyn BrainBackend>) -> Arc<BrainRouter> {
+        let mut backends: BTreeMap<String, Arc<dyn BrainBackend>> = BTreeMap::new();
+        backends.insert("stub".into(), backend);
+        let mut profiles = BTreeMap::new();
+        profiles.insert("fast".into(), vec!["stub".into()]);
+        Arc::new(BrainRouter::from_parts(profiles, backends))
+    }
+
+    #[tokio::test]
+    async fn text_only_job_persists_redacted_final_reply_and_spend() {
+        let registered_secret = "paw-super-secret-value-99";
+        let provider_token = "sk-ant-api03-1234567890abcdef";
+        let redactor = Redactor::new([registered_secret.to_owned()]);
+        let store = Arc::new(Mutex::new(Store::open_in_memory(redactor).expect("store")));
+        let policy = Arc::new(PolicyEngine::default());
+        let brain = build_single_brain_router(Arc::new(StaticReplyBrain {
+            text: format!("Hello owner; key={registered_secret} tok={provider_token}"),
+            cost_usd: 0.0042,
+            latency_ms: 17,
+            cancel_on_call: None,
+        }));
+        let runner = JobRunner::new(Arc::clone(&store), policy, brain);
+
+        let now = fixed_now();
+        let job = Job::new("say hello", TrustLevel::OwnerDirect);
+        store.lock().await.create_job(&job).expect("create job");
+
+        let outcome = runner
+            .run_job(job.id, "fast", "say hello", now)
+            .await
+            .expect("run job");
+        assert!(matches!(
+            outcome,
+            JobRunOutcome::Completed { ref job, .. }
+                if job.status == JobStatus::Completed && job.step_count == 1
+        ));
+
+        let guard = store.lock().await;
+        let reloaded = guard.get_job(job.id).expect("get job").expect("exists");
+        assert_eq!(reloaded.status, JobStatus::Completed);
+        assert_eq!(reloaded.step_count, 1);
+
+        let steps = guard.list_job_steps(job.id).expect("list steps");
+        assert_eq!(steps.len(), 1);
+        let step = &steps[0];
+        assert_eq!(step.step_index, 1);
+        assert_eq!(step.tool_name, ASSISTANT_REPLY_STEP);
+        assert_eq!(step.latency_ms, 17);
+        assert!((step.cost_usd - 0.0042).abs() < 1e-9);
+        assert_eq!(
+            step.output_summary,
+            "Hello owner; key=[REDACTED] tok=[REDACTED]"
+        );
+        assert!(!step.output_summary.contains(registered_secret));
+        assert!(!step.output_summary.contains(provider_token));
+        let args: Value = serde_json::from_str(&step.args_json).expect("args json");
+        assert_eq!(args["backend"], "stub");
+        assert_eq!(args["profile"], "fast");
+
+        let spend = guard
+            .spend_since(now - Duration::hours(1))
+            .expect("spend since");
+        assert!((spend - 0.0042).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn text_only_job_with_blank_reply_does_not_record_empty_step() {
+        let store = Arc::new(Mutex::new(
+            Store::open_in_memory(Redactor::default()).expect("store"),
+        ));
+        let policy = Arc::new(PolicyEngine::default());
+        let brain = build_single_brain_router(Arc::new(StaticReplyBrain {
+            text: "   \n\t ".into(),
+            cost_usd: 0.0,
+            latency_ms: 5,
+            cancel_on_call: None,
+        }));
+        let runner = JobRunner::new(Arc::clone(&store), policy, brain);
+
+        let now = fixed_now();
+        let job = Job::new("blank reply", TrustLevel::OwnerDirect);
+        store.lock().await.create_job(&job).expect("create job");
+
+        let outcome = runner
+            .run_job(job.id, "fast", "hello", now)
+            .await
+            .expect("run job");
+        assert!(matches!(
+            outcome,
+            JobRunOutcome::Completed { ref job, .. }
+                if job.status == JobStatus::Completed && job.step_count == 0
+        ));
+
+        let guard = store.lock().await;
+        assert_eq!(
+            guard.list_job_steps(job.id).expect("list steps"),
+            Vec::<JobStep>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_text_only_job_does_not_persist_reply_or_overwrite_status() {
+        let store = Arc::new(Mutex::new(
+            Store::open_in_memory(Redactor::default()).expect("store"),
+        ));
+        let policy = Arc::new(PolicyEngine::default());
+        let now = fixed_now();
+        let job = Job::new("cancel text job", TrustLevel::OwnerDirect);
+        store.lock().await.create_job(&job).expect("create job");
+
+        let brain = build_single_brain_router(Arc::new(StaticReplyBrain {
+            text: "should not be persisted".into(),
+            cost_usd: 0.01,
+            latency_ms: 9,
+            cancel_on_call: Some((Arc::clone(&store), job.id, now + Duration::seconds(1))),
+        }));
+        let runner = JobRunner::new(Arc::clone(&store), policy, brain);
+
+        let outcome = runner
+            .run_job(job.id, "fast", "hello", now)
+            .await
+            .expect("run job");
+        assert!(matches!(
+            outcome,
+            JobRunOutcome::Denied { ref job, .. } if job.status == JobStatus::Cancelled
+        ));
+
+        let guard = store.lock().await;
+        let reloaded = guard.get_job(job.id).expect("get job").expect("exists");
+        assert_eq!(reloaded.status, JobStatus::Cancelled);
+        assert_eq!(reloaded.step_count, 0);
+        assert_eq!(
+            guard.list_job_steps(job.id).expect("list steps"),
+            Vec::<JobStep>::new()
+        );
     }
 }

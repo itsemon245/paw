@@ -308,7 +308,12 @@ impl UiSurface for MatrixSurface {
     }
 
     async fn send_notification(&self, title: &str, body: &str) -> Result<(), ChannelError> {
-        let text = format!("[{title}]\n{body}");
+        let trimmed_title = title.trim();
+        let text = if trimmed_title.is_empty() {
+            body.to_owned()
+        } else {
+            format!("[{trimmed_title}]\n{body}")
+        };
         let _ = self.send_message(&text, None).await?;
         Ok(())
     }
@@ -634,6 +639,29 @@ mod tests {
         assert!(mx.sync("s1", 1000).await.is_err());
         assert!(mx.send_notification("t", "b").await.is_err());
         assert!(mx.sync("s1", 1000).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn matrix_send_notification_omits_empty_title_prefix() {
+        let (base, recorded, server) =
+            spawn_mock_matrix(vec![("200 OK", vec![], r#"{"event_id":"$ev10"}"#.into())]).await;
+        let mx = MatrixSurface::new(
+            base,
+            "syt_tok",
+            "@owner:example.org",
+            "!paw:example.org",
+            Redactor::default(),
+        );
+
+        mx.send_notification("   ", "Full reply body")
+            .await
+            .expect("send notification");
+
+        let reqs = recorded.lock().await;
+        let put_body = reqs[0].split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(put_body).expect("json body");
+        assert_eq!(parsed["body"], "Full reply body");
         server.abort();
     }
 }
