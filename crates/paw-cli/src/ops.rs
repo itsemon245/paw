@@ -3,21 +3,25 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use paw_core::{
-    BrainBackendConfig, DEFAULT_CONFIG_PATH, IpcRequest, IpcResponse, PawConfig, expand_tilde,
-    parse_env_file,
+    BrainBackendConfig, DEFAULT_CONFIG_PATH, IpcRequest, IpcResponse, PawConfig, Redactor,
+    expand_tilde, parse_env_file,
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::send_ipc_request;
 
 pub const DEFAULT_SOCKET_STR: &str = "~/.local/state/paw/pawd.sock";
 const DAEMON_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const TELEGRAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct InitOptions {
     pub config_path: PathBuf,
@@ -44,13 +48,24 @@ pub fn resolve_effective_socket(
     if let Some(raw) = socket_override {
         return PathBuf::from(expand_tilde(raw));
     }
-    let (cfg_path, env_path) = resolve_config_and_env_paths(config_override);
+    let (cfg_path, _) = resolve_config_and_env_paths(config_override);
     if let Some(path) = cfg_path
-        && let Ok(cfg) = PawConfig::load_from_path_with_env(&path, env_path.as_deref())
+        && let Some(socket) = read_socket_path_from_config(&path)
     {
-        return PathBuf::from(expand_tilde(&cfg.daemon.socket_path));
+        return socket;
     }
     PathBuf::from(expand_tilde(DEFAULT_SOCKET_STR))
+}
+
+fn read_socket_path_from_config(path: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: toml::Value = toml::from_str(&raw).ok()?;
+    let socket = parsed
+        .get("daemon")
+        .and_then(|daemon| daemon.get("socket_path"))
+        .and_then(toml::Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    Some(PathBuf::from(expand_tilde(socket)))
 }
 
 /// Interactive (or `--non-interactive`) first-time setup creating `~/.config/paw/config.toml`
@@ -150,13 +165,10 @@ fn prompt_init_choices() -> Result<InitChoices> {
         {
             bail!("Telegram bot token cannot contain whitespace, quotes, or control characters");
         }
-        let id_raw = prompt_line("Telegram verified owner chat ID (numeric): ")?;
-        let chat_id: i64 = id_raw
-            .parse()
-            .context("owner chat ID must be a non-zero integer")?;
-        if chat_id == 0 {
-            bail!("owner chat ID cannot be 0");
-        }
+        let mut stdin = io::stdin().lock();
+        let mut stdout = io::stdout();
+        let chat_id =
+            prompt_telegram_setup(&tg_raw, &HttpTelegramSetupApi, &mut stdin, &mut stdout)?;
         (Some(tg_raw), chat_id)
     };
 
@@ -181,16 +193,37 @@ fn prompt_init_choices() -> Result<InitChoices> {
 }
 
 fn prompt_line(prompt: &str) -> Result<String> {
-    print!("{prompt}");
-    io::stdout().flush()?;
-    let mut buf = String::new();
-    io::stdin().read_line(&mut buf)?;
-    Ok(buf.trim().to_owned())
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout();
+    prompt_line_io(&mut stdin, &mut stdout, prompt)
 }
 
 fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout();
+    prompt_yes_no_io(&mut stdin, &mut stdout, prompt, default_yes)
+}
+
+fn prompt_line_io<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+) -> Result<String> {
+    write!(writer, "{prompt}")?;
+    writer.flush()?;
+    let mut buf = String::new();
+    reader.read_line(&mut buf)?;
+    Ok(buf.trim().to_owned())
+}
+
+fn prompt_yes_no_io<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+    default_yes: bool,
+) -> Result<bool> {
     let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
-    let ans = prompt_line(&format!("{prompt} {hint}: "))?;
+    let ans = prompt_line_io(reader, writer, &format!("{prompt} {hint}: "))?;
     if ans.is_empty() {
         return Ok(default_yes);
     }
@@ -198,6 +231,261 @@ fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
         ans.to_ascii_lowercase().as_str(),
         "y" | "yes" | "true"
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TelegramBotInfo {
+    username: Option<String>,
+    first_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetectedPrivateChat {
+    chat_id: i64,
+    username: Option<String>,
+    first_name: Option<String>,
+}
+
+trait TelegramSetupApi {
+    fn get_me(&self, bot_token: &str) -> Result<TelegramBotInfo>;
+    fn latest_private_chat(&self, bot_token: &str) -> Result<Option<DetectedPrivateChat>>;
+}
+
+#[derive(Debug, Deserialize)]
+struct SetupTelegramApiResponse<T> {
+    ok: bool,
+    result: Option<T>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetupTelegramBot {
+    username: Option<String>,
+    first_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetupTelegramUpdate {
+    update_id: i64,
+    message: Option<SetupTelegramMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetupTelegramMessage {
+    chat: SetupTelegramChat,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetupTelegramChat {
+    id: i64,
+    #[serde(rename = "type")]
+    chat_type: String,
+    username: Option<String>,
+    first_name: Option<String>,
+}
+
+struct HttpTelegramSetupApi;
+
+impl HttpTelegramSetupApi {
+    fn call<T: for<'de> Deserialize<'de>>(
+        bot_token: &str,
+        method: &str,
+        payload: Option<&serde_json::Value>,
+    ) -> Result<T> {
+        // Always scrub the bot token from transport errors so it never appears in terminal output.
+        let redactor = Redactor::new(vec![bot_token.to_owned()]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed starting HTTP runtime for Telegram setup")?;
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(TELEGRAM_SETUP_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| anyhow!("{}", redactor.redact(&e.to_string())))?;
+            let url = format!("https://api.telegram.org/bot{bot_token}/{method}");
+            let request = match payload {
+                Some(body) => client.post(&url).json(body),
+                None => client.get(&url),
+            };
+            let resp = request
+                .send()
+                .await
+                .map_err(|e| anyhow!("{}", redactor.redact(&e.to_string())))?;
+            let status = resp.status();
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| anyhow!("{}", redactor.redact(&e.to_string())))?;
+            parse_telegram_api_response(&body, status.is_success(), status.as_u16(), &redactor)
+        })
+    }
+}
+
+impl TelegramSetupApi for HttpTelegramSetupApi {
+    fn get_me(&self, bot_token: &str) -> Result<TelegramBotInfo> {
+        let bot: SetupTelegramBot = Self::call(bot_token, "getMe", None)?;
+        Ok(TelegramBotInfo {
+            username: bot.username,
+            first_name: bot.first_name,
+        })
+    }
+
+    fn latest_private_chat(&self, bot_token: &str) -> Result<Option<DetectedPrivateChat>> {
+        let payload = serde_json::json!({
+            "allowed_updates": ["message"],
+            "limit": 100,
+        });
+        let updates: Vec<SetupTelegramUpdate> =
+            Self::call(bot_token, "getUpdates", Some(&payload))?;
+        Ok(extract_latest_private_chat(&updates))
+    }
+}
+
+fn parse_telegram_api_response<T: for<'de> Deserialize<'de>>(
+    body: &str,
+    status_ok: bool,
+    status_code: u16,
+    redactor: &Redactor,
+) -> Result<T> {
+    let parsed: SetupTelegramApiResponse<T> = serde_json::from_str(body)
+        .map_err(|_| anyhow!("Telegram API HTTP {status_code}: invalid JSON response"))?;
+    if !parsed.ok || !status_ok {
+        let desc = parsed
+            .description
+            .as_deref()
+            .unwrap_or("Telegram API request failed");
+        bail!("{}", redactor.redact(desc));
+    }
+    parsed
+        .result
+        .ok_or_else(|| anyhow!("Telegram API response missing result"))
+}
+
+fn extract_latest_private_chat(updates: &[SetupTelegramUpdate]) -> Option<DetectedPrivateChat> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            let chat = &update.message.as_ref()?.chat;
+            if chat.chat_type != "private" || chat.id == 0 {
+                return None;
+            }
+            Some((
+                update.update_id,
+                DetectedPrivateChat {
+                    chat_id: chat.id,
+                    username: chat.username.clone(),
+                    first_name: chat.first_name.clone(),
+                },
+            ))
+        })
+        .max_by_key(|(update_id, _)| *update_id)
+        .map(|(_, chat)| chat)
+}
+
+fn format_chat_label(chat: &DetectedPrivateChat) -> String {
+    match (&chat.username, &chat.first_name) {
+        (Some(user), Some(name)) => format!("@{user} ({name})"),
+        (Some(user), None) => format!("@{user}"),
+        (None, Some(name)) => name.clone(),
+        (None, None) => "private chat".into(),
+    }
+}
+
+fn prompt_telegram_setup<R: BufRead, W: Write>(
+    bot_token: &str,
+    api: &dyn TelegramSetupApi,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<i64> {
+    let redactor = Redactor::new(vec![bot_token.to_owned()]);
+    match api.get_me(bot_token) {
+        Ok(bot) => {
+            if let Some(username) = &bot.username {
+                writeln!(
+                    writer,
+                    "Verified Telegram bot: @{username} ({})",
+                    bot.first_name
+                )?;
+            } else {
+                writeln!(writer, "Verified Telegram bot: {}", bot.first_name)?;
+            }
+            let auto_detect = prompt_yes_no_io(
+                reader,
+                writer,
+                "Auto-detect your Telegram owner_chat_id?",
+                true,
+            )?;
+            if auto_detect {
+                if let Some(username) = &bot.username {
+                    let _ = prompt_line_io(
+                        reader,
+                        writer,
+                        &format!(
+                            "Send /start (or any message) to @{username} in Telegram, then press Enter: "
+                        ),
+                    )?;
+                } else {
+                    let _ = prompt_line_io(
+                        reader,
+                        writer,
+                        "Send /start (or any message) to your bot in Telegram, then press Enter: ",
+                    )?;
+                }
+                match api.latest_private_chat(bot_token) {
+                    Ok(Some(chat)) => {
+                        let label = format_chat_label(&chat);
+                        let confirmed = prompt_yes_no_io(
+                            reader,
+                            writer,
+                            &format!(
+                                "Detected chat ID {} ({label}). Use this as owner_chat_id?",
+                                chat.chat_id
+                            ),
+                            true,
+                        )?;
+                        if confirmed {
+                            return Ok(chat.chat_id);
+                        }
+                    }
+                    Ok(None) => {
+                        writeln!(
+                            writer,
+                            "No recent private message found via Telegram getUpdates; falling back to manual entry."
+                        )?;
+                    }
+                    Err(err) => {
+                        writeln!(
+                            writer,
+                            "Could not fetch Telegram updates ({}); falling back to manual entry.",
+                            redactor.redact(&err.to_string())
+                        )?;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            writeln!(
+                writer,
+                "Could not verify Telegram bot token ({}); falling back to manual chat ID entry.",
+                redactor.redact(&err.to_string())
+            )?;
+        }
+    }
+
+    let id_raw = prompt_line_io(
+        reader,
+        writer,
+        "Telegram verified owner chat ID (numeric): ",
+    )?;
+    let chat_id: i64 = id_raw
+        .parse()
+        .context("owner chat ID must be a non-zero integer")?;
+    if chat_id == 0 {
+        bail!("owner chat ID cannot be 0");
+    }
+    Ok(chat_id)
 }
 
 fn generate_secret_token() -> String {
@@ -333,13 +621,12 @@ pub fn run_start(socket_override: Option<&str>, config_override: Option<&Path>) 
     log_file.set_permissions(fs::Permissions::from_mode(0o600))?;
     let log_err = log_file.try_clone()?;
 
-    let mut cmd = Command::new(&pawd_bin);
-    if let Some(cfg) = config_override {
-        cmd.arg("--config").arg(cfg);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err));
+    let mut cmd = build_daemon_command(
+        &pawd_bin,
+        config_override,
+        Stdio::from(log_file),
+        Stdio::from(log_err),
+    );
 
     let mut child = cmd.spawn().with_context(|| {
         format!(
@@ -657,6 +944,23 @@ fn find_on_path(program: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| dir.join(program).is_file())
 }
 
+fn build_daemon_command(
+    pawd_bin: &Path,
+    config_override: Option<&Path>,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> Command {
+    let mut cmd = Command::new(pawd_bin);
+    if let Some(cfg) = config_override {
+        cmd.arg("--config").arg(cfg);
+    }
+    cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    // Put pawd in its own process group so exiting the invoking shell does not terminate it.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
 fn resolve_pawd_binary() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let sibling = exe.with_file_name("pawd");
@@ -836,6 +1140,153 @@ mod tests {
     }
 
     #[test]
+    fn resolve_effective_socket_reads_custom_socket_when_unrelated_secret_env_vars_are_unset() {
+        let tmp = std::env::temp_dir().join(format!("paw-sock-unset-env-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let cfg_path = tmp.join("config.toml");
+        let custom_sock = tmp.join("isolated-pawd.sock");
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"[daemon]
+socket_path = "{}"
+
+[gateway]
+enabled = true
+bind_addr = "127.0.0.1:8787"
+auth_token = "${{PAW_GATEWAY_TOKEN}}"
+
+[channels.telegram]
+enabled = true
+bot_token = "${{PAW_TELEGRAM_BOT_TOKEN}}"
+owner_chat_id = 123456
+"#,
+                custom_sock.display()
+            ),
+        )
+        .expect("write cfg");
+
+        assert_eq!(resolve_effective_socket(None, Some(&cfg_path)), custom_sock);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct FakeTelegramSetupApi {
+        me: std::result::Result<TelegramBotInfo, String>,
+        latest_chat: std::result::Result<Option<DetectedPrivateChat>, String>,
+    }
+
+    impl TelegramSetupApi for FakeTelegramSetupApi {
+        fn get_me(&self, _bot_token: &str) -> Result<TelegramBotInfo> {
+            self.me.clone().map_err(|e| anyhow!("{e}"))
+        }
+
+        fn latest_private_chat(&self, _bot_token: &str) -> Result<Option<DetectedPrivateChat>> {
+            self.latest_chat.clone().map_err(|e| anyhow!("{e}"))
+        }
+    }
+
+    #[test]
+    fn extract_latest_private_chat_picks_most_recent_private_and_ignores_groups() {
+        let payload = r#"[
+            {"update_id": 10, "message": {"chat": {"id": 111, "type": "private", "username": "old_user", "first_name": "Old"}}},
+            {"update_id": 25, "message": {"chat": {"id": -100999, "type": "supergroup", "title": "Team"}}},
+            {"update_id": 30, "message": {"chat": {"id": 222, "type": "private", "username": "alice", "first_name": "Alice"}}},
+            {"update_id": 40, "message": {"chat": {"id": -555, "type": "group"}}},
+            {"update_id": 50}
+        ]"#;
+        let updates: Vec<SetupTelegramUpdate> = serde_json::from_str(payload).expect("parse");
+        let detected = extract_latest_private_chat(&updates).expect("private chat");
+        assert_eq!(detected.chat_id, 222);
+        assert_eq!(detected.username.as_deref(), Some("alice"));
+        assert_eq!(detected.first_name.as_deref(), Some("Alice"));
+
+        let group_only =
+            r#"[{"update_id": 1, "message": {"chat": {"id": -1001, "type": "group"}}}]"#;
+        let group_updates: Vec<SetupTelegramUpdate> =
+            serde_json::from_str(group_only).expect("parse");
+        assert!(extract_latest_private_chat(&group_updates).is_none());
+    }
+
+    #[test]
+    fn telegram_setup_auto_detects_and_confirms_owner_chat_id_without_leaking_token() {
+        let secret_token = "123456:SECRET_TEST_TOKEN_DO_NOT_PRINT";
+        let api = FakeTelegramSetupApi {
+            me: Ok(TelegramBotInfo {
+                username: Some("paw_test_bot".into()),
+                first_name: "Paw Test".into(),
+            }),
+            latest_chat: Ok(Some(DetectedPrivateChat {
+                chat_id: 424_242,
+                username: Some("alice".into()),
+                first_name: Some("Alice".into()),
+            })),
+        };
+        let mut input = io::Cursor::new(b"\n\n\n".as_slice());
+        let mut output = Vec::new();
+
+        let chat_id = prompt_telegram_setup(secret_token, &api, &mut input, &mut output)
+            .expect("auto-detect succeeds");
+        assert_eq!(chat_id, 424_242);
+
+        let transcript = String::from_utf8(output).expect("utf8");
+        assert!(transcript.contains("@paw_test_bot"));
+        assert!(transcript.contains("424242"));
+        assert!(transcript.contains("@alice"));
+        assert!(
+            !transcript.contains(secret_token),
+            "bot token must never be printed"
+        );
+    }
+
+    #[test]
+    fn telegram_setup_falls_back_to_manual_entry_on_offline_skip_or_empty_updates() {
+        let secret_token = "999999:SUPER_SECRET_BOT_TOKEN";
+
+        // 1. Offline / getMe error (even if error text mentions the raw token, it must be redacted).
+        let offline_api = FakeTelegramSetupApi {
+            me: Err(format!(
+                "error sending request for url https://api.telegram.org/bot{secret_token}/getMe"
+            )),
+            latest_chat: Ok(None),
+        };
+        let mut input = io::Cursor::new(b"777888\n".as_slice());
+        let mut output = Vec::new();
+        let chat_id = prompt_telegram_setup(secret_token, &offline_api, &mut input, &mut output)
+            .expect("manual fallback after offline getMe");
+        assert_eq!(chat_id, 777_888);
+        let transcript = String::from_utf8(output).expect("utf8");
+        assert!(!transcript.contains(secret_token));
+        assert!(transcript.contains("[REDACTED]"));
+
+        // 2. User skips auto-detection.
+        let ok_api = FakeTelegramSetupApi {
+            me: Ok(TelegramBotInfo {
+                username: Some("paw_bot".into()),
+                first_name: "Paw".into(),
+            }),
+            latest_chat: Ok(None),
+        };
+        let mut input = io::Cursor::new(b"n\n555444\n".as_slice());
+        let mut output = Vec::new();
+        let chat_id = prompt_telegram_setup(secret_token, &ok_api, &mut input, &mut output)
+            .expect("manual fallback when auto-detect declined");
+        assert_eq!(chat_id, 555_444);
+
+        // 3. Auto-detection finds no private updates.
+        let mut input = io::Cursor::new(b"y\n\n333222\n".as_slice());
+        let mut output = Vec::new();
+        let chat_id = prompt_telegram_setup(secret_token, &ok_api, &mut input, &mut output)
+            .expect("manual fallback when no updates found");
+        assert_eq!(chat_id, 333_222);
+
+        // 4. Rejects 0 on manual fallback.
+        let mut input = io::Cursor::new(b"n\n0\n".as_slice());
+        let mut output = Vec::new();
+        assert!(prompt_telegram_setup(secret_token, &ok_api, &mut input, &mut output).is_err());
+    }
+
+    #[test]
     fn gateway_probe_verifies_bearer_auth_and_http_200() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr").to_string();
@@ -854,5 +1305,51 @@ mod tests {
 
         probe_gateway_status(&addr, "secret-gw-token-1234").expect("200 ok");
         handle.join().expect("join");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_pid_and_pgrp(stat_line: &str) -> (u32, u32) {
+        let pid: u32 = stat_line
+            .split_once(' ')
+            .expect("pid delimiter in /proc stat")
+            .0
+            .parse()
+            .expect("numeric pid");
+        let after_comm = stat_line
+            .rsplit_once(')')
+            .expect("comm terminator in /proc stat")
+            .1;
+        let pgrp: u32 = after_comm
+            .split_whitespace()
+            .nth(2)
+            .expect("pgrp field in /proc stat")
+            .parse()
+            .expect("numeric pgrp");
+        (pid, pgrp)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_command_detaches_child_into_its_own_process_group() {
+        let parent_stat = fs::read_to_string("/proc/self/stat").expect("read parent stat");
+        let (_, parent_pgrp) = parse_pid_and_pgrp(&parent_stat);
+
+        let mut cmd =
+            build_daemon_command(Path::new("/bin/sh"), None, Stdio::piped(), Stdio::null());
+        cmd.args(["-c", "read -r s < /proc/self/stat && printf '%s\\n' \"$s\""]);
+        let child = cmd.spawn().expect("spawn detached probe");
+        let expected_pid = child.id();
+        let output = child.wait_with_output().expect("wait for probe");
+        assert!(
+            output.status.success(),
+            "probe exited with {}",
+            output.status
+        );
+
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stat");
+        let (child_pid, child_pgrp) = parse_pid_and_pgrp(stdout.trim());
+        assert_eq!(child_pid, expected_pid);
+        assert_eq!(child_pgrp, expected_pid);
+        assert_ne!(child_pgrp, parent_pgrp);
     }
 }
