@@ -74,6 +74,7 @@ Read the relevant rule before editing code in its scope:
 - [04-logging-and-secrets.md](.agents/rules/04-logging-and-secrets.md) — Structured `tracing` fields, secret redaction, never log tokens/payloads.
 - [05-testing-and-verification.md](.agents/rules/05-testing-and-verification.md) — Deterministic tests, regression tests, strict assertions, no weakened tests.
 - [06-security-and-self-evolution.md](.agents/rules/06-security-and-self-evolution.md) — Policy kernel invariants, protected paths, and security advisories.
+- [07-tdd-red-green-refactor.md](.agents/rules/07-tdd-red-green-refactor.md) — Mandatory red-green-refactor TDD before implementing features, bug fixes, or regression fixes.
 
 ## Agent Skills (`.agents/skills/`)
 
