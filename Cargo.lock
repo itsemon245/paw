@@ -807,7 +807,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "paw-channels"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "paw-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "paw-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "paw-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "paw-harness"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "paw-core",
  "toml",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "paw-llm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "paw-core",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "paw-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "paw-plugin-briefing"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "paw-plugin-slack"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "paw-plugin-worktree-runner"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "paw-core",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "paw-plugins"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "paw-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "paw-core",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "paw-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1013,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "paw-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "paw-core",

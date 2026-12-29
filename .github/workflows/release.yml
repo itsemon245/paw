@@ -10,6 +10,12 @@ on:
         description: 'Release tag to build and publish (e.g. v0.1.0)'
         required: true
         type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and attach binaries for (e.g. v0.1.1)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -84,7 +90,7 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo update --workspace --offline
+          cargo update --workspace
           cargo build --release --locked --bin paw --bin pawd --bin paw-node
 
       - name: Package release archive & SHA-256
