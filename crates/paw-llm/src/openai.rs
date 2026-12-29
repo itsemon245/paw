@@ -285,7 +285,7 @@ fn parse_openai_response(
     for call in first.message.tool_calls {
         let arguments: Value =
             serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
-        let target_paths = extract_target_paths(&arguments);
+        let target_paths = crate::extract_target_paths(&arguments);
         tool_calls.push(ProposedToolCall {
             id: call.id,
             name: call.function.name,
@@ -307,25 +307,6 @@ fn parse_openai_response(
         cost_usd: 0.0,
         latency_ms,
     })
-}
-
-fn extract_target_paths(args: &Value) -> Vec<String> {
-    let mut paths = Vec::new();
-    if let Some(obj) = args.as_object() {
-        for key in ["path", "file", "file_path", "repo_path", "target_path"] {
-            if let Some(val) = obj.get(key).and_then(Value::as_str) {
-                paths.push(val.to_owned());
-            }
-        }
-        if let Some(arr) = obj.get("paths").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(val) = item.as_str() {
-                    paths.push(val.to_owned());
-                }
-            }
-        }
-    }
-    paths
 }
 
 #[derive(Debug, Serialize)]

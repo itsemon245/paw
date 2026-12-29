@@ -233,6 +233,25 @@ impl BrainRouter {
     }
 }
 
+pub(crate) fn extract_target_paths(args: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(obj) = args.as_object() {
+        for key in ["path", "file", "file_path", "repo_path", "target_path"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                paths.push(val.to_owned());
+            }
+        }
+        if let Some(arr) = obj.get("paths").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(val) = item.as_str() {
+                    paths.push(val.to_owned());
+                }
+            }
+        }
+    }
+    paths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
