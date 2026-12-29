@@ -41,6 +41,9 @@ pub trait UiSurface: Send + Sync {
     ) -> Result<(), ChannelError> {
         Ok(())
     }
+    async fn send_typing(&self) -> Result<(), ChannelError> {
+        Ok(())
+    }
 }
 
 /// Multi-surface fan-out hub coordinating redacted notifications, live job cards, and approvals.
@@ -120,6 +123,14 @@ impl ChannelHub {
                     error = %err,
                     "approval card resolution update failed"
                 );
+            }
+        }
+    }
+
+    pub async fn broadcast_typing(&self) {
+        for surface in &self.surfaces {
+            if let Err(err) = surface.send_typing().await {
+                warn!(surface = surface.name(), error = %err, "typing indicator delivery failed");
             }
         }
     }

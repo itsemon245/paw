@@ -1,0 +1,60 @@
+[project]
+site_name = "paw"
+site_description = "Local-first, Linux-native 24/7 personal autonomous AI daemon and CLI"
+site_url = "https://itsemon245.github.io/paw/"
+repo_url = "https://github.com/itsemon245/paw"
+repo_name = "itsemon245/paw"
+
+nav = [
+    { "Home" = "index.md" },
+    { "Guides" = [
+        { "Overview" = "guides/README.md" },
+        { "Setup & Onboarding" = "guides/SETUP_AND_ONBOARDING.md" },
+        { "Plugins & MCP Servers" = "guides/PLUGINS_AND_MCP.md" },
+        { "Memory & Workflows" = "guides/MEMORY_AND_WORKFLOWS.md" },
+        { "Security & Approvals" = "guides/SECURITY_AND_APPROVALS.md" },
+    ]},
+    { "Architecture" = [
+        { "Vision" = "VISION.md" },
+        { "v0.1 Scope" = "IMMEDIATE_GOAL.md" },
+        { "Technical Spec" = "SPEC.md" },
+        { "Roadmap" = "ROADMAP.md" },
+    ]},
+    { "Security" = [
+        { "Security Ledger" = "security/README.md" },
+    ]},
+]
+
+[project.theme]
+features = [
+    "navigation.tabs",
+    "navigation.tabs.sticky",
+    "navigation.sections",
+    "navigation.path",
+    "navigation.footer",
+    "navigation.top",
+    "navigation.instant",
+    "navigation.instant.prefetch",
+    "content.code.copy",
+    "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "black"
+accent = "amber"
+
+[project.theme.palette.toggle]
+icon = "material/brightness-4"
+name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "indigo"
+accent = "amber"
+
+[project.theme.palette.toggle]
+icon = "material/brightness-7"
+name = "Switch to dark mode"

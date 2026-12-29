@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.1.0)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -13,20 +19,27 @@ jobs:
     name: Verify Workspace Before Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Validate release tag format
+      - name: Resolve and validate release tag
+        id: resolve
         env:
-          TAG: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          TAG="${INPUT_TAG:-${REF_NAME}}"
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || [[ "${TAG}" == *..* ]]; then
             echo "error: invalid release tag '${TAG}' (expected semver like v0.1.0 or v0.1.0-rc1)" >&2
             exit 1
           fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,6 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.tag }}
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -73,7 +87,7 @@ jobs:
 
       - name: Package release archive & SHA-256
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.verify.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
@@ -126,22 +140,26 @@ jobs:
           cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.verify.outputs.tag }}
         run: |
           set -euo pipefail
-          args=(
-            release create "${TAG}"
-            dist/*.tar.gz
-            dist/SHA256SUMS.txt
-            --title "paw ${TAG}"
-            --verify-tag
-            --generate-notes
-          )
-          if [[ "${TAG}" == *-* ]]; then
-            args+=(--prerelease)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            args=(
+              release create "${TAG}"
+              dist/*.tar.gz
+              dist/SHA256SUMS.txt
+              --title "paw ${TAG}"
+              --verify-tag
+              --generate-notes
+            )
+            if [[ "${TAG}" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
           fi
-          gh "${args[@]}"

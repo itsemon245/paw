@@ -31,7 +31,7 @@ pub use consolidation::{
     run_memory_consolidation,
 };
 pub use cron::{CronError, CronJobSpec, CronSchedule, CronScheduler};
-pub use paw_llm::ProposedToolCall;
+pub use paw_llm::{ProposedToolCall, StreamCallback};
 pub use router::{FastPathRouter, FastPathRule, FastRouteDecision};
 pub use runner::{JobRunOutcome, JobRunner, JobRunnerError};
 

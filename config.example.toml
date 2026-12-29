@@ -80,7 +80,7 @@ enabled = [] # e.g. ["briefing", "slack", "worktree-runner"]
 # args = ["mcp-servers/homelab-health/server.py"]
 # transport = "stdio"
 # timeout_secs = 10
-# max_risk_tier = "tier0_read_only"
+# max_risk_tier = "tier0_readonly" # "tier0_readonly", "tier1_isolated", "tier2_external", or "tier3_destructive"
 # [plugins.mcp.env]
 # PAW_HOMELAB_ALLOWED_PATHS = "/,/home"
 # PAW_HOMELAB_PROBE_ALLOWLIST = "http://127.0.0.1:8787"

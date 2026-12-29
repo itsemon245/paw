@@ -135,6 +135,34 @@ impl TelegramSurface {
         Ok(parsed.result)
     }
 
+    /// Register the bot's owner slash commands with Telegram (`setMyCommands`) for client autocomplete.
+    pub async fn register_commands(&self) -> Result<(), ChannelError> {
+        let url = format!("{}/setMyCommands", self.api_base);
+        let payload = json!({
+            "commands": [
+                { "command": "status", "description": "Show daemon or job status" },
+                { "command": "jobs", "description": "List recent jobs" },
+                { "command": "logs", "description": "Show steps for a job" },
+                { "command": "cancel", "description": "Cancel a running or queued job" },
+                { "command": "steer", "description": "Add a steering note to a job" },
+                { "command": "brief", "description": "Run a personalized briefing now" },
+                { "command": "approve", "description": "Approve a pending action" },
+                { "command": "reject", "description": "Reject a pending action" }
+            ]
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
+        let _: Option<serde_json::Value> = self
+            .parse_telegram_response(resp, "setMyCommands failed")
+            .await?;
+        Ok(())
+    }
+
     /// Acknowledge an inline keyboard callback press so Telegram clears the button spinner.
     pub async fn answer_callback_query(
         &self,
@@ -400,6 +428,25 @@ impl UiSurface for TelegramSurface {
         }
         Ok(())
     }
+
+    async fn send_typing(&self) -> Result<(), ChannelError> {
+        let url = format!("{}/sendChatAction", self.api_base);
+        let payload = json!({
+            "chat_id": self.owner_chat_id,
+            "action": "typing",
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| ChannelError::Transport(self.redactor.redact(&e.to_string())))?;
+        let _: Option<serde_json::Value> = self
+            .parse_telegram_response(resp, "sendChatAction failed")
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -663,6 +710,86 @@ mod tests {
             serde_json::from_str(reqs[1].split("\r\n\r\n").nth(1).unwrap_or("")).expect("json2");
         assert_eq!(body1["text"], part_a);
         assert_eq!(body2["text"], part_b);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn telegram_register_commands_posts_owner_commands_and_redacts_token_on_error() {
+        let (base, recorded, server) =
+            spawn_mock_telegram(vec![r#"{"ok":true,"result":true}"#.into()]).await;
+
+        let tg = TelegramSurface::from_api_base(base, 424_242, Redactor::default());
+        tg.register_commands().await.expect("register commands");
+
+        let reqs = recorded.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("POST /bot-test/setMyCommands HTTP/1.1"));
+        let body: serde_json::Value =
+            serde_json::from_str(reqs[0].split("\r\n\r\n").nth(1).unwrap_or("")).expect("json");
+        let commands = body["commands"].as_array().expect("commands array");
+        let names: Vec<&str> = commands
+            .iter()
+            .filter_map(|c| c["command"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "status", "jobs", "logs", "cancel", "steer", "brief", "approve", "reject"
+            ]
+        );
+        for cmd in commands {
+            let desc = cmd["description"].as_str().unwrap_or("");
+            assert!(
+                !desc.trim().is_empty(),
+                "command description must not be empty: {cmd}"
+            );
+        }
+        server.abort();
+
+        // Bind then drop a local listener so the port refuses connections immediately without real network.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+
+        let secret_token = "999888777:AAFakeBotSecretTokenForRedactionTest";
+        let redactor = Redactor::new([secret_token.to_owned()]);
+        let broken_tg = TelegramSurface::from_api_base(
+            format!("http://{closed_addr}/bot{secret_token}"),
+            424_242,
+            redactor,
+        );
+        let err = broken_tg
+            .register_commands()
+            .await
+            .expect_err("expected transport error on closed port");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(secret_token),
+            "bot token leaked in error: {msg}"
+        );
+        assert!(
+            msg.contains("[REDACTED]"),
+            "expected redacted marker in transport error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_send_typing_posts_send_chat_action_with_typing() {
+        let (base, recorded, server) =
+            spawn_mock_telegram(vec![r#"{"ok":true,"result":true}"#.into()]).await;
+
+        let tg = TelegramSurface::from_api_base(base, 424_242, Redactor::default());
+        tg.send_typing().await.expect("send typing");
+
+        let reqs = recorded.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("POST /bot-test/sendChatAction HTTP/1.1"));
+        let body: serde_json::Value =
+            serde_json::from_str(reqs[0].split("\r\n\r\n").nth(1).unwrap_or("")).expect("json");
+        assert_eq!(body["chat_id"], 424_242);
+        assert_eq!(body["action"], "typing");
         server.abort();
     }
 }

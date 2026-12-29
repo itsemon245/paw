@@ -2,6 +2,8 @@
 /target/
 /dist/
 /build/
+/site/
+/.cache/
 *.o
 *.so
 *.dylib

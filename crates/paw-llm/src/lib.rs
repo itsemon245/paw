@@ -131,11 +131,21 @@ pub struct BrainResponse {
     pub latency_ms: u64,
 }
 
+/// Callback invoked incrementally as a streaming brain backend produces text chunks.
+pub type StreamCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Uniform interface implemented by CLI executors (`agy`, `claude`) and HTTP providers.
 #[async_trait]
 pub trait BrainBackend: Send + Sync {
     fn name(&self) -> &str;
     async fn complete(&self, request: &BrainRequest) -> Result<BrainResponse, BrainError>;
+    async fn complete_streaming(
+        &self,
+        request: &BrainRequest,
+        _on_chunk: Option<StreamCallback>,
+    ) -> Result<BrainResponse, BrainError> {
+        self.complete(request).await
+    }
 }
 
 /// Profile-based brain router with ordered fallback across heterogeneous backends.
@@ -199,6 +209,15 @@ impl BrainRouter {
 
     /// Execute `request` against the configured profile fallback chain.
     pub async fn complete(&self, request: &BrainRequest) -> Result<BrainResponse, BrainError> {
+        self.complete_streaming(request, None).await
+    }
+
+    /// Execute `request` against the configured profile fallback chain, forwarding incremental text chunks.
+    pub async fn complete_streaming(
+        &self,
+        request: &BrainRequest,
+        on_chunk: Option<StreamCallback>,
+    ) -> Result<BrainResponse, BrainError> {
         let chain = self
             .profiles
             .get(&request.profile)
@@ -211,7 +230,7 @@ impl BrainRouter {
                 continue;
             };
 
-            match backend.complete(request).await {
+            match backend.complete_streaming(request, on_chunk.clone()).await {
                 Ok(response) => return Ok(response),
                 Err(err) if err.should_fallback() => {
                     warn!(

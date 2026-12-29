@@ -262,7 +262,13 @@ async fn spawn_background_tasks(
         tokio::spawn(run_slack_listener_loop(Arc::clone(ctx))),
     ];
     if let Some(tg) = surfaces.telegram {
-        bg_tasks.push(tokio::spawn(run_telegram_poll_loop(tg, Arc::clone(ctx))));
+        let tg_ctx = Arc::clone(ctx);
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(err) = tg.register_commands().await {
+                warn!(error = %err, "failed registering Telegram slash commands");
+            }
+            run_telegram_poll_loop(tg, tg_ctx).await;
+        }));
     }
     if let Some(dc) = surfaces.discord {
         bg_tasks.push(tokio::spawn(run_discord_poll_loop(dc, Arc::clone(ctx))));
