@@ -398,6 +398,24 @@ impl WorktreeRunnerPlugin {
         staging_branch: &str,
         git_timeout: Duration,
     ) -> Result<(bool, Vec<String>, Option<String>), PluginError> {
+        let remote_ref = format!("refs/remotes/{}/{source_branch}", resolved.remote);
+        let verify_ref = git::run_git(
+            worktree_path,
+            &["rev-parse", "--verify", "--quiet", &remote_ref],
+            git_timeout,
+        )
+        .await?;
+        if verify_ref.timed_out {
+            return Err(PluginError::Execution(format!(
+                "git rev-parse timed out verifying remote branch '{source_ref}'"
+            )));
+        }
+        if !verify_ref.success {
+            return Err(PluginError::InvalidInput(format!(
+                "remote branch '{source_ref}' not found"
+            )));
+        }
+
         self.progress.report(&format!(
             "merging {source_ref} into isolated {staging_branch}"
         ));
@@ -410,11 +428,27 @@ impl WorktreeRunnerPlugin {
         if merge.success {
             return Ok((true, Vec::new(), None));
         }
+
+        let conflicted = list_unmerged_files(worktree_path, git_timeout).await?;
+        if conflicted.is_empty() {
+            let detail = if !merge.stderr.trim().is_empty() {
+                self.redactor.redact(merge.stderr.trim())
+            } else if !merge.stdout.trim().is_empty() {
+                self.redactor.redact(merge.stdout.trim())
+            } else {
+                format!("exit code {:?}", merge.exit_code)
+            };
+            return Err(PluginError::Execution(format!(
+                "git merge {source_ref} into {staging_branch} failed: {detail}"
+            )));
+        }
+
         self.handle_merge_conflict(
             resolved,
             worktree_path,
             source_branch,
             staging_branch,
+            conflicted,
             git_timeout,
         )
         .await
@@ -426,22 +460,9 @@ impl WorktreeRunnerPlugin {
         worktree_path: &Path,
         source_branch: &str,
         staging_branch: &str,
+        conflicted: Vec<String>,
         git_timeout: Duration,
     ) -> Result<(bool, Vec<String>, Option<String>), PluginError> {
-        let conflicts_out = git::run_git(
-            worktree_path,
-            &["diff", "--name-only", "--diff-filter=U"],
-            git_timeout,
-        )
-        .await?;
-        let conflicted: Vec<String> = conflicts_out
-            .stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-
         // Security invariant: never delegate protected kernel or secret file conflicts to an autonomous CLI resolver.
         let protected_conflicts = self.find_protected_files(&conflicted);
         if !protected_conflicts.is_empty() {
@@ -474,19 +495,7 @@ impl WorktreeRunnerPlugin {
                 })
                 .await?;
 
-            let remaining = git::run_git(
-                worktree_path,
-                &["diff", "--name-only", "--diff-filter=U"],
-                git_timeout,
-            )
-            .await?;
-            let remaining_files: Vec<String> = remaining
-                .stdout
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
+            let remaining_files = list_unmerged_files(worktree_path, git_timeout).await?;
 
             if remaining_files.is_empty() {
                 let commit =
@@ -748,6 +757,25 @@ impl Tool for CleanupWorktreeTool {
             .cleanup_job_worktree(&parsed.repo, &parsed.job_id)
             .await
     }
+}
+
+async fn list_unmerged_files(
+    worktree_path: &Path,
+    timeout: Duration,
+) -> Result<Vec<String>, PluginError> {
+    let out = git::run_git(
+        worktree_path,
+        &["diff", "--name-only", "--diff-filter=U"],
+        timeout,
+    )
+    .await?;
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
 }
 
 async fn abort_merge_logged(worktree_path: &Path, timeout: Duration) {
@@ -1402,5 +1430,133 @@ mod tests {
         assert!(!protected_conflict.merge_clean);
         assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
         assert!(!Path::new(&protected_conflict.worktree_path).exists());
+    }
+
+    #[tokio::test]
+    async fn missing_remote_branch_returns_not_found_error_and_cleans_up_worktree() {
+        let fixture = TempGitFixture::new();
+        let repo_str = fixture.local_repo.to_string_lossy().into_owned();
+
+        // Create a local-only branch that is never pushed to `origin`.
+        run_git_sync(&fixture.local_repo, &["checkout", "-b", "feat/missing"]);
+        fs::write(fixture.local_repo.join("local_only.txt"), "unpushed\n").expect("write local");
+        run_git_sync(&fixture.local_repo, &["add", "local_only.txt"]);
+        run_git_sync(&fixture.local_repo, &["commit", "-m", "unpushed commit"]);
+        run_git_sync(&fixture.local_repo, &["checkout", "staging"]);
+
+        let mut repos = BTreeMap::new();
+        repos.insert("demo".into(), sh_repo_cfg(&repo_str, "true", 10));
+        let cfg = WorktreeRunnerConfig {
+            allowed_repos: vec![repo_str],
+            protected_paths: vec!["crates/paw-policy".into()],
+            repos,
+            ..WorktreeRunnerConfig::default()
+        };
+        let plugin = WorktreeRunnerPlugin::new(cfg, fixture.state_dir.clone(), Redactor::default());
+
+        let job_id = "job-missing-remote";
+        let err = plugin
+            .stage_and_test(&StageAndTestRequest {
+                repo: "demo".into(),
+                source_branch: "feat/missing".into(),
+                staging_branch: None,
+                job_id: Some(job_id.into()),
+                retain_for_push: true,
+            })
+            .await
+            .unwrap_err();
+
+        match err {
+            PluginError::InvalidInput(msg) => {
+                assert!(
+                    msg.contains("origin/feat/missing") && msg.contains("not found"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected PluginError::InvalidInput, got {other:?}"),
+        }
+
+        // WorktreeCleanupGuard must have removed both the worktree directory and temp branch.
+        let worktree_path = fixture.state_dir.join("worktrees").join(job_id);
+        assert!(!worktree_path.exists());
+        let branch_check = StdCommand::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/paw/stage-{job_id}"),
+            ])
+            .current_dir(&fixture.local_repo)
+            .status()
+            .expect("git rev-parse");
+        assert!(!branch_check.success());
+    }
+
+    #[tokio::test]
+    async fn non_conflict_merge_failure_returns_execution_error_and_cleans_up_worktree() {
+        let fixture = TempGitFixture::new();
+        let repo_str = fixture.local_repo.to_string_lossy().into_owned();
+
+        // Push an orphan branch with unrelated history so `origin/feat/unrelated` exists
+        // but `git merge` fails with zero unmerged files.
+        run_git_sync(
+            &fixture.local_repo,
+            &["checkout", "--orphan", "feat/unrelated"],
+        );
+        run_git_sync(&fixture.local_repo, &["rm", "-rf", "."]);
+        fs::write(fixture.local_repo.join("orphan.txt"), "unrelated\n").expect("write orphan");
+        run_git_sync(&fixture.local_repo, &["add", "orphan.txt"]);
+        run_git_sync(&fixture.local_repo, &["commit", "-m", "orphan root"]);
+        run_git_sync(
+            &fixture.local_repo,
+            &["push", "-u", "origin", "feat/unrelated"],
+        );
+        run_git_sync(&fixture.local_repo, &["checkout", "staging"]);
+
+        let mut repos = BTreeMap::new();
+        repos.insert("demo".into(), sh_repo_cfg(&repo_str, "true", 10));
+        let cfg = WorktreeRunnerConfig {
+            allowed_repos: vec![repo_str],
+            protected_paths: vec!["crates/paw-policy".into()],
+            repos,
+            ..WorktreeRunnerConfig::default()
+        };
+        let plugin = WorktreeRunnerPlugin::new(cfg, fixture.state_dir.clone(), Redactor::default());
+
+        let job_id = "job-unrelated-history";
+        let err = plugin
+            .stage_and_test(&StageAndTestRequest {
+                repo: "demo".into(),
+                source_branch: "feat/unrelated".into(),
+                staging_branch: None,
+                job_id: Some(job_id.into()),
+                retain_for_push: true,
+            })
+            .await
+            .unwrap_err();
+
+        match err {
+            PluginError::Execution(msg) => {
+                assert!(
+                    msg.contains("git merge origin/feat/unrelated into staging failed"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected PluginError::Execution, got {other:?}"),
+        }
+
+        let worktree_path = fixture.state_dir.join("worktrees").join(job_id);
+        assert!(!worktree_path.exists());
+        let branch_check = StdCommand::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/paw/stage-{job_id}"),
+            ])
+            .current_dir(&fixture.local_repo)
+            .status()
+            .expect("git rev-parse");
+        assert!(!branch_check.success());
     }
 }
