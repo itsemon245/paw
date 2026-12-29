@@ -94,7 +94,7 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo update --workspace --offline
+          cargo update --workspace
           cargo build --release --locked --bin paw --bin pawd --bin paw-node
 
       - name: Package canary archive & SHA-256
