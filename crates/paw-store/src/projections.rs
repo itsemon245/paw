@@ -1,16 +1,19 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use paw_core::{MemoryFact, Redactor};
+use rusqlite::params;
 use uuid::Uuid;
 
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, parse_date};
 
+const MARK_FACT_IN_FILE: &str =
+    "UPDATE memory_facts SET in_file = 1 WHERE scope = ?1 AND key = ?2 AND in_file = 0";
 const MANAGED_START: &str = "<!-- paw:managed:start -->";
 const MANAGED_END: &str = "<!-- paw:managed:end -->";
 
@@ -21,11 +24,43 @@ pub struct ProjectionSyncReport {
     pub facts_synced: usize,
 }
 
-/// Decoupled disk snapshot of Markdown facts read outside the SQLite lock.
+/// An earlier value of a fact and the day it was replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedValue {
+    pub replaced_on: NaiveDate,
+    pub content: String,
+}
+
+/// One `- **key**: value` line with its indented `source`, `verified` and `replaced` details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedFact {
+    pub key: String,
+    pub content: String,
+    pub source: Option<String>,
+    pub verified_on: Option<NaiveDate>,
+    pub replaced: Vec<ReplacedValue>,
+}
+
+/// A current fact together with its earlier values, ready to be written to Markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactRecord {
+    pub fact: MemoryFact,
+    pub replaced: Vec<ReplacedValue>,
+}
+
+/// Decoupled disk snapshot of Markdown facts read outside the `SQLite` lock.
 #[derive(Debug, Clone, Default)]
 pub struct ImportedProjectionBatch {
+    /// False when the memory folder was absent, so missing facts must not be treated as removed.
+    pub folder_found: bool,
     pub files_touched: usize,
-    pub facts: Vec<(String, String, String)>,
+    /// Scope and fact, in file order. A later entry for the same key overrides an earlier one.
+    pub facts: Vec<(String, ImportedFact)>,
+}
+
+/// Whether facts in `scope` have a Markdown file as their master copy.
+pub(crate) fn is_file_backed_scope(scope: &str) -> bool {
+    matches!(scope, "profile" | "interests" | "people") || scope.starts_with("project:")
 }
 
 /// Sanitize a project slug into a safe single path component (`[a-z0-9_-]`).
@@ -65,33 +100,77 @@ fn find_managed_span(markdown: &str) -> Option<(usize, usize)> {
     Some((start, search_from + rel_end + MANAGED_END.len()))
 }
 
-fn parse_fact_lines(section: &str) -> Vec<(String, String)> {
-    let mut facts = Vec::new();
+fn parse_fact_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    let (key, value) = trimmed
+        .strip_prefix("- **")
+        .or_else(|| trimmed.strip_prefix("* **"))?
+        .split_once("**:")?;
+    Some((sanitize_managed_token(key), sanitize_managed_token(value)))
+}
+
+enum FactDetail {
+    Source(String),
+    Verified(NaiveDate),
+    Replaced(ReplacedValue),
+}
+
+fn parse_fact_detail(line: &str) -> Option<FactDetail> {
+    if !line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let (label, value) = line.trim().strip_prefix("- ")?.split_once(':')?;
+    let value = sanitize_managed_token(value);
+    if value.is_empty() {
+        return None;
+    }
+    match label.split_once(' ') {
+        None if label == "source" => Some(FactDetail::Source(value)),
+        None if label == "verified" => value.parse().ok().map(FactDetail::Verified),
+        Some(("replaced", day)) => Some(FactDetail::Replaced(ReplacedValue {
+            replaced_on: day.trim().parse().ok()?,
+            content: value,
+        })),
+        _ => None,
+    }
+}
+
+fn parse_fact_lines(section: &str) -> Vec<ImportedFact> {
+    let mut facts: Vec<ImportedFact> = Vec::new();
+    let mut inside_fact = false;
     for line in section.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed
-            .strip_prefix("- **")
-            .or_else(|| trimmed.strip_prefix("* **"))
-        else {
-            continue;
-        };
-        let Some((key, value)) = rest.split_once("**:") else {
-            continue;
-        };
-        let key = sanitize_managed_token(key);
-        let value = sanitize_managed_token(value);
-        if !key.is_empty() && !value.is_empty() {
-            facts.push((key, value));
+        if let Some((key, content)) = parse_fact_line(line) {
+            inside_fact = !key.is_empty() && !content.is_empty();
+            if inside_fact {
+                facts.push(ImportedFact {
+                    key,
+                    content,
+                    source: None,
+                    verified_on: None,
+                    replaced: Vec::new(),
+                });
+            }
+        } else if !line.starts_with([' ', '\t']) {
+            inside_fact = false;
+        } else if inside_fact
+            && let Some(fact) = facts.last_mut()
+            && let Some(detail) = parse_fact_detail(line)
+        {
+            match detail {
+                FactDetail::Source(source) => fact.source = Some(source),
+                FactDetail::Verified(day) => fact.verified_on = Some(day),
+                FactDetail::Replaced(value) => fact.replaced.push(value),
+            }
         }
     }
     facts
 }
 
-/// Parse `- **key**: value` lines from a human-editable Markdown projection file.
+/// Parse facts from a human-editable Markdown memory file.
 ///
 /// Managed block facts are emitted first, followed by manual lines outside the managed block,
-/// so owner edits outside the managed block always take precedence on upsert.
-pub fn parse_markdown_facts(markdown: &str) -> Vec<(String, String)> {
+/// so owner edits outside the managed block always take precedence on import.
+pub fn parse_markdown_facts(markdown: &str) -> Vec<ImportedFact> {
     if let Some((start, end)) = find_managed_span(markdown) {
         let mut facts = parse_fact_lines(&markdown[start..end]);
         facts.extend(parse_fact_lines(&markdown[..start]));
@@ -102,14 +181,24 @@ pub fn parse_markdown_facts(markdown: &str) -> Vec<(String, String)> {
     }
 }
 
-fn render_managed_section(facts: &[MemoryFact], newline: &str) -> String {
-    let mut lines = Vec::with_capacity(facts.len() + 2);
-    lines.push(MANAGED_START.to_owned());
-    for fact in facts {
+fn render_managed_section(records: &[FactRecord], newline: &str) -> String {
+    let mut lines = vec![MANAGED_START.to_owned()];
+    for FactRecord { fact, replaced } in records {
         let key = sanitize_managed_token(&fact.key);
+        if key.is_empty() {
+            continue;
+        }
         let content = sanitize_managed_token(&fact.content);
-        if !key.is_empty() {
-            lines.push(format!("- **{key}**: {content}"));
+        lines.push(format!("- **{key}**: {content}"));
+        if let Some(source) = &fact.source {
+            lines.push(format!("  - source: {}", sanitize_managed_token(source)));
+        }
+        if let Some(day) = fact.verified_on {
+            lines.push(format!("  - verified: {day}"));
+        }
+        for value in replaced {
+            let content = sanitize_managed_token(&value.content);
+            lines.push(format!("  - replaced {}: {content}", value.replaced_on));
         }
     }
     lines.push(MANAGED_END.to_owned());
@@ -118,30 +207,48 @@ fn render_managed_section(facts: &[MemoryFact], newline: &str) -> String {
 
 fn strip_managed_fact_lines(section: &str, keys: &BTreeSet<String>) -> String {
     let mut out = String::with_capacity(section.len());
+    let mut inside_promoted = false;
     for line in section.split_inclusive('\n') {
-        let trimmed = line.trim();
-        let is_promoted = trimmed
-            .strip_prefix("- **")
-            .or_else(|| trimmed.strip_prefix("* **"))
-            .and_then(|rest| rest.split_once("**:"))
-            .is_some_and(|(k, _)| keys.contains(&sanitize_managed_token(k)));
-        if !is_promoted {
-            out.push_str(line);
+        if let Some((key, value)) = parse_fact_line(line) {
+            inside_promoted = !value.is_empty() && keys.contains(&key);
+            if inside_promoted {
+                continue;
+            }
+        } else if !line.starts_with([' ', '\t']) {
+            inside_promoted = false;
+        } else if inside_promoted && parse_fact_detail(line).is_some() {
+            continue;
         }
+        out.push_str(line);
     }
     out
+}
+
+/// Lines of a managed section that are neither facts nor their details, such as an owner's note.
+fn unmanaged_lines(managed: &str) -> Vec<&str> {
+    managed
+        .lines()
+        .filter(|line| {
+            !line.trim().is_empty()
+                && !line.contains(MANAGED_START)
+                && !line.contains(MANAGED_END)
+                && parse_fact_line(line)
+                    .is_none_or(|(key, value)| key.is_empty() || value.is_empty())
+                && parse_fact_detail(line).is_none()
+        })
+        .collect()
 }
 
 fn merge_with_existing_markdown(
     title: &str,
     existing: Option<&str>,
-    facts: &[MemoryFact],
+    facts: &[FactRecord],
 ) -> String {
     let newline = existing.map_or("\n", |s| if s.contains("\r\n") { "\r\n" } else { "\n" });
     let managed = render_managed_section(facts, newline);
     let managed_keys: BTreeSet<String> = facts
         .iter()
-        .map(|f| sanitize_managed_token(&f.key))
+        .map(|r| sanitize_managed_token(&r.fact.key))
         .collect();
 
     if let Some(current) = existing {
@@ -149,6 +256,11 @@ fn merge_with_existing_markdown(
             let before = strip_managed_fact_lines(&current[..start], &managed_keys);
             let after = strip_managed_fact_lines(&current[end..], &managed_keys);
             let mut merged = format!("{before}{managed}{after}");
+            let misplaced = unmanaged_lines(&current[start..end]);
+            if !misplaced.is_empty() {
+                let notes = misplaced.join(newline);
+                merged = format!("{}{newline}{newline}{notes}", merged.trim_end());
+            }
             if !merged.ends_with('\n') {
                 merged.push_str(newline);
             }
@@ -271,17 +383,18 @@ pub fn read_markdown_projections_from_disk(
     if !memory_dir.exists() {
         return Ok(batch);
     }
+    batch.folder_found = true;
 
     for (scope, path) in projection_files(memory_dir)? {
         let Some(raw) = read_existing_if_present(&path)? else {
             continue;
         };
-        let pairs = parse_markdown_facts(&raw);
-        if !pairs.is_empty() {
+        let facts = parse_markdown_facts(&raw);
+        if !facts.is_empty() {
             batch.files_touched += 1;
-            for (key, content) in pairs {
-                batch.facts.push((scope.clone(), key, content));
-            }
+            batch
+                .facts
+                .extend(facts.into_iter().map(|fact| (scope.clone(), fact)));
         }
     }
     Ok(batch)
@@ -290,27 +403,27 @@ pub fn read_markdown_projections_from_disk(
 /// Write redacted Markdown projections to disk without holding any SQLite lock.
 pub fn write_markdown_projections_to_disk(
     memory_dir: &Path,
-    all_facts: Vec<MemoryFact>,
+    all_facts: &[FactRecord],
     redactor: &Redactor,
 ) -> Result<ProjectionSyncReport, StoreError> {
     ensure_private_dir(memory_dir)?;
-    let mut by_scope: BTreeMap<String, Vec<MemoryFact>> = BTreeMap::new();
-    for mut fact in all_facts {
+    let mut by_scope: BTreeMap<String, Vec<FactRecord>> = BTreeMap::new();
+    for record in all_facts {
+        let mut record = record.clone();
+        let fact = &mut record.fact;
         fact.scope = redactor.redact(&fact.scope);
         fact.key = redactor.redact(&fact.key);
         fact.content = redactor.redact(&fact.content);
-        if let Some(raw_slug) = fact.scope.strip_prefix("project:")
-            && let Some(slug) = sanitize_project_slug(raw_slug)
-        {
-            by_scope
-                .entry(format!("project:{slug}"))
-                .or_default()
-                .push(fact);
-        } else {
-            by_scope.entry(fact.scope.clone()).or_default().push(fact);
-        }
+        let scope = fact
+            .scope
+            .strip_prefix("project:")
+            .and_then(sanitize_project_slug)
+            .map_or_else(|| fact.scope.clone(), |slug| format!("project:{slug}"));
+        by_scope.entry(scope).or_default().push(record);
     }
 
+    let existing_paths: BTreeMap<String, PathBuf> =
+        projection_files(memory_dir)?.into_iter().collect();
     let mut report = ProjectionSyncReport::default();
     for (scope, filename, title) in [
         ("profile", "profile.md", "Profile"),
@@ -329,7 +442,10 @@ pub fn write_markdown_projections_to_disk(
 
     for (scope, facts) in &by_scope {
         if let Some(slug) = scope.strip_prefix("project:") {
-            let path = memory_dir.join("projects").join(format!("{slug}.md"));
+            let path = existing_paths
+                .get(scope)
+                .cloned()
+                .unwrap_or_else(|| memory_dir.join("projects").join(format!("{slug}.md")));
             let existing = read_existing_if_present(&path)?;
             let title = format!("Project: {slug}");
             let rendered = merge_with_existing_markdown(&title, existing.as_deref(), facts);
@@ -343,30 +459,228 @@ pub fn write_markdown_projections_to_disk(
 }
 
 impl Store {
-    /// Apply a pre-read Markdown projection batch into SQLite (redacting secrets and updating embeddings).
+    /// Make the index match a pre-read snapshot of the Markdown files, redacting secrets.
+    ///
+    /// Facts that were in a file before and no longer are get removed from the index. Facts that
+    /// never reached a file are kept, so the next export can write them.
     pub fn apply_imported_projections(
         &mut self,
         batch: &ImportedProjectionBatch,
         now: DateTime<Utc>,
     ) -> Result<ProjectionSyncReport, StoreError> {
-        let mut facts_synced = 0;
-        for (scope, key, content) in &batch.facts {
-            let fact = MemoryFact {
-                id: Uuid::new_v4(),
-                scope: scope.clone(),
-                key: key.clone(),
-                content: content.clone(),
-                source_job_id: None,
-                created_at: now,
-                updated_at: now,
-            };
-            self.upsert_memory_with_embedding(&fact, None)?;
-            facts_synced += 1;
-        }
-        Ok(ProjectionSyncReport {
+        let report = ProjectionSyncReport {
             files_touched: batch.files_touched,
-            facts_synced,
-        })
+            facts_synced: batch.facts.len(),
+        };
+        if !batch.folder_found {
+            return Ok(report);
+        }
+
+        let mut incoming: BTreeMap<(String, String), ImportedFact> = BTreeMap::new();
+        for (scope, raw) in &batch.facts {
+            let mut fact = self.redact_imported_fact(raw);
+            let id = (self.redactor.redact(scope), fact.key.clone());
+            if let Some(overridden) = incoming.remove(&id) {
+                fact.replaced.extend(overridden.replaced);
+            }
+            incoming.insert(id, fact);
+        }
+        let existing: HashMap<(String, String), MemoryFact> = self
+            .list_memory_facts(None)?
+            .into_iter()
+            .map(|fact| ((fact.scope.clone(), fact.key.clone()), fact))
+            .collect();
+        let mut unwritten_history = self.load_fact_history(true)?;
+
+        for ((scope, key), fact) in &incoming {
+            let id = (scope.clone(), key.clone());
+            let current = existing.get(&id);
+            let content_changed = current.is_some_and(|c| c.content != fact.content);
+            let last_replaced = unwritten_history
+                .remove(&id)
+                .unwrap_or_default()
+                .iter()
+                .chain(&fact.replaced)
+                .map(|value| value.replaced_on)
+                .chain(content_changed.then(|| now.date_naive()))
+                .max();
+            let verified_on = fact
+                .verified_on
+                .filter(|day| last_replaced.is_none_or(|replaced| *day >= replaced));
+            let unchanged = current.is_some_and(|c| {
+                !content_changed && c.source == fact.source && c.verified_on == verified_on
+            });
+            if !unchanged {
+                self.upsert_memory_with_embedding(
+                    &MemoryFact {
+                        id: Uuid::new_v4(),
+                        scope: scope.clone(),
+                        key: key.clone(),
+                        content: fact.content.clone(),
+                        source: fact.source.clone(),
+                        verified_on,
+                        source_job_id: None,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    None,
+                )?;
+            }
+        }
+        self.mirror_file_membership(&incoming)?;
+        Ok(report)
+    }
+
+    fn redact_imported_fact(&self, fact: &ImportedFact) -> ImportedFact {
+        ImportedFact {
+            key: self.redactor.redact(&fact.key),
+            content: self.redactor.redact(&fact.content),
+            source: fact.source.as_deref().map(|s| self.redactor.redact(s)),
+            verified_on: fact.verified_on,
+            replaced: fact
+                .replaced
+                .iter()
+                .map(|value| ReplacedValue {
+                    replaced_on: value.replaced_on,
+                    content: self.redactor.redact(&value.content),
+                })
+                .collect(),
+        }
+    }
+
+    /// Record what the files contain now and drop index rows whose line was removed from a file.
+    fn mirror_file_membership(
+        &mut self,
+        incoming: &BTreeMap<(String, String), ImportedFact>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let previously_in_file = {
+            let mut stmt = tx.prepare("SELECT scope, key FROM memory_facts WHERE in_file = 1")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<(String, String)>, _>>()?
+        };
+        for id in previously_in_file {
+            if !incoming.contains_key(&id) {
+                tx.execute(
+                    "DELETE FROM memory_facts WHERE scope = ?1 AND key = ?2",
+                    params![id.0, id.1],
+                )?;
+            }
+        }
+        {
+            let mut mark_fact = tx.prepare(MARK_FACT_IN_FILE)?;
+            for (scope, key) in incoming.keys() {
+                mark_fact.execute(params![scope, key])?;
+            }
+        }
+
+        tx.execute(
+            "UPDATE memory_fact_history SET in_file = 2 WHERE in_file = 1",
+            [],
+        )?;
+        {
+            let mut mark_history = tx.prepare(
+                "INSERT INTO memory_fact_history (scope, key, content, replaced_on, in_file)
+                 VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT(scope, key, content) DO UPDATE SET
+                   replaced_on = CASE WHEN in_file = 0
+                     THEN MAX(replaced_on, excluded.replaced_on)
+                     ELSE excluded.replaced_on END,
+                   in_file = 1",
+            )?;
+            for ((scope, key), fact) in incoming {
+                for value in &fact.replaced {
+                    mark_history.execute(params![
+                        scope,
+                        key,
+                        value.content,
+                        value.replaced_on.to_string()
+                    ])?;
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM memory_fact_history WHERE in_file = 2 OR NOT EXISTS (
+                 SELECT 1 FROM memory_facts f
+                 WHERE f.scope = memory_fact_history.scope AND f.key = memory_fact_history.key
+             )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record that `records` were written to files, so deleting their line later forgets them.
+    pub fn mark_exported(&mut self, records: &[FactRecord]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut mark_fact = tx.prepare(MARK_FACT_IN_FILE)?;
+            let mut mark_history = tx.prepare(
+                "UPDATE memory_fact_history SET in_file = 1
+                 WHERE scope = ?1 AND key = ?2 AND content = ?3 AND in_file = 0",
+            )?;
+            for FactRecord { fact, replaced } in records {
+                if !is_file_backed_scope(&fact.scope) {
+                    continue;
+                }
+                mark_fact.execute(params![fact.scope, fact.key])?;
+                for value in replaced {
+                    mark_history.execute(params![fact.scope, fact.key, value.content])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn load_fact_history(
+        &self,
+        only_unwritten: bool,
+    ) -> Result<HashMap<(String, String), Vec<ReplacedValue>>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT scope, key, content, replaced_on FROM memory_fact_history
+             WHERE in_file = 0 OR NOT ?1
+             ORDER BY replaced_on DESC, content ASC",
+        )?;
+        let rows = stmt.query_map([only_unwritten], |row| {
+            Ok((
+                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut history: HashMap<(String, String), Vec<ReplacedValue>> = HashMap::new();
+        for row in rows {
+            let (id, content, day) = row?;
+            history.entry(id).or_default().push(ReplacedValue {
+                replaced_on: parse_date("memory_fact_history.replaced_on", &day)?,
+                content,
+            });
+        }
+        Ok(history)
+    }
+
+    /// Earlier values of one fact, newest first. They are never returned by recall or search.
+    pub fn fact_history(&self, scope: &str, key: &str) -> Result<Vec<ReplacedValue>, StoreError> {
+        Ok(self
+            .load_fact_history(false)?
+            .remove(&(scope.to_owned(), key.to_owned()))
+            .unwrap_or_default())
+    }
+
+    /// Every current fact with its earlier values, for writing Markdown files outside the lock.
+    pub fn list_fact_records(&self) -> Result<Vec<FactRecord>, StoreError> {
+        let mut history = self.load_fact_history(false)?;
+        Ok(self
+            .list_memory_facts(None)?
+            .into_iter()
+            .map(|fact| FactRecord {
+                replaced: history
+                    .remove(&(fact.scope.clone(), fact.key.clone()))
+                    .unwrap_or_default(),
+                fact,
+            })
+            .collect())
     }
 
     /// Import human-edited Markdown projections (`profile.md`, `interests.md`, `people.md`,
@@ -383,11 +697,13 @@ impl Store {
     /// Export redacted semantic facts into human-editable Markdown projections under `memory_dir`,
     /// preserving any manual notes outside the `<!-- paw:managed:start/end -->` block.
     pub fn export_markdown_projections(
-        &self,
+        &mut self,
         memory_dir: &Path,
     ) -> Result<ProjectionSyncReport, StoreError> {
-        let all_facts = self.list_memory_facts(None)?;
-        write_markdown_projections_to_disk(memory_dir, all_facts, &self.redactor)
+        let all_facts = self.list_fact_records()?;
+        let report = write_markdown_projections_to_disk(memory_dir, &all_facts, &self.redactor)?;
+        self.mark_exported(&all_facts)?;
+        Ok(report)
     }
 
     /// Clone the store's secret redactor for out-of-lock projection writes.

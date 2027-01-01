@@ -988,6 +988,8 @@ mod tests {
                     scope: "profile".into(),
                     key: "os".into(),
                     content: "Arch Linux with Hyprland".into(),
+                    source: None,
+                    verified_on: None,
                     source_job_id: None,
                     created_at: Utc::now(),
                     updated_at: Utc::now(),

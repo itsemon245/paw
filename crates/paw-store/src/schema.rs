@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::StoreError;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 3;
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_V1: &str = r"
 CREATE TABLE IF NOT EXISTS events (
@@ -146,6 +146,21 @@ CREATE TABLE IF NOT EXISTS daily_summaries (
 );
 ";
 
+const MIGRATION_V4: &str = r"
+ALTER TABLE memory_facts ADD COLUMN source TEXT;
+ALTER TABLE memory_facts ADD COLUMN verified_on TEXT;
+ALTER TABLE memory_facts ADD COLUMN in_file INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS memory_fact_history (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    content TEXT NOT NULL,
+    replaced_on TEXT NOT NULL,
+    in_file INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (scope, key, content)
+);
+";
+
 pub fn apply_migrations(conn: &mut Connection) -> Result<i64, StoreError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -190,10 +205,56 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<i64, StoreError> {
         tx.commit()?;
     }
 
+    if current < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_V4)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (4, datetime('now'))",
+            [],
+        )?;
+        tx.commit()?;
+    }
+
     let final_version: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
         |row| row.get(0),
     )?;
     Ok(final_version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrading_from_v3_keeps_existing_facts() {
+        let mut conn = Connection::open_in_memory().expect("conn");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, 'x'), (2, 'x'), (3, 'x');",
+        )
+        .expect("version table");
+        for migration in [MIGRATION_V1, MIGRATION_V2, MIGRATION_V3] {
+            conn.execute_batch(migration).expect("old schema");
+        }
+        conn.execute(
+            "INSERT INTO memory_facts (id, scope, key, content, created_at, updated_at)
+             VALUES ('a', 'profile', 'login', 'Connecting needs the VPN', 't', 't')",
+            [],
+        )
+        .expect("old fact");
+
+        assert_eq!(apply_migrations(&mut conn).expect("upgrade"), 4);
+        assert_eq!(apply_migrations(&mut conn).expect("second run"), 4);
+
+        let row: (String, Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT content, source, verified_on, in_file FROM memory_facts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("fact kept");
+        assert_eq!(row, ("Connecting needs the VPN".into(), None, None, 0));
+    }
 }
