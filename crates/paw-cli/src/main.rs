@@ -1,3 +1,4 @@
+mod memory_eval;
 mod ops;
 
 use std::io::{BufRead, BufReader, Write};
@@ -107,6 +108,23 @@ enum MemoryAction {
     },
     /// Run a memory consolidation ("sleep pass") and sync Markdown projections.
     Consolidate,
+    /// Score recall against a private file of real questions. Works without `pawd`.
+    Eval {
+        /// TOML file with `[[case]]` entries: `id`, `prompt`, `expect`, `forbid`, `confirmed`.
+        cases: PathBuf,
+        /// Memory folder to test. Defaults to the one in the configuration.
+        #[arg(long)]
+        memory_dir: Option<PathBuf>,
+        /// Most facts recalled per case. Defaults to `recall_limit` in the configuration.
+        #[arg(short, long)]
+        limit: Option<usize>,
+        /// Succeed if at least this many cases pass. Defaults to all of them.
+        #[arg(long)]
+        min_pass: Option<usize>,
+        /// Optional explicit config file path.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -152,6 +170,28 @@ fn main() -> Result<()> {
         Command::Memory {
             action: MemoryAction::Consolidate,
         } => IpcRequest::ConsolidateMemory,
+        Command::Memory {
+            action:
+                MemoryAction::Eval {
+                    cases,
+                    memory_dir,
+                    limit,
+                    min_pass,
+                    config,
+                },
+        } => {
+            let (dir, limit) = match (memory_dir, limit) {
+                (Some(dir), Some(limit)) => (dir, limit),
+                (dir, limit) => {
+                    let settings = ops::load_config_or_default(config.as_deref())?;
+                    (
+                        dir.unwrap_or_else(|| settings.memory_dir()),
+                        limit.unwrap_or(settings.memory.recall_limit),
+                    )
+                }
+            };
+            return memory_eval::run(&cases, &dir, limit, min_pass);
+        }
     };
 
     let socket_path = ops::resolve_effective_socket(socket_override, None);
