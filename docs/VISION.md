@@ -12,6 +12,12 @@ Unlike general-purpose chat or coding agents that live inside a single terminal 
 
 ---
 
+## What We Use It For First
+
+The first real job is a **work assistant**: answer questions with evidence, open small reviewed pull requests, ask before anything sensitive, and remember what it learns. See the [Immediate Goal](IMMEDIATE_GOAL.md). Everything below stays the direction, but desktop, voice and AR work is frozen until the assistant is in daily use.
+
+---
+
 ## Core Pillars of the Ultimate System
 
 ### 1. Deep Linux Desktop Awareness & Control
@@ -40,7 +46,8 @@ Memory that grows more useful over months rather than degrading into noisy vecto
 
 - **Working memory:** Ephemeral ring buffer of active windows, clipboard, recent audio/chat, and running jobs.
 - **Episodic memory:** Privacy-filtered, compressed timeline of work sessions, decisions, conversations, and task outcomes (automatically paused around password managers, private browsing, and secret files).
-- **Semantic memory:** Structured, inspectable facts about your projects, teammates, preferences, workflows, and priorities — projected to human-readable Markdown so you can audit or correct what the agent believes.
+- **Semantic memory:** Structured, inspectable facts about your projects, teammates, preferences, workflows, and priorities. The human-readable Markdown files are the master copy, so you can audit, correct, version and take them to another agent. Databases and search indexes are rebuilt from them.
+- **Fact history:** Each fact records its source, when it was last verified and what it replaced, so an outdated value is never recalled as current.
 - **Procedural memory:** Reusable skills, scripts, and verified workflows distilled from past runs.
 - **Background consolidation:** Periodic offline "sleep" passes that summarize raw logs into clean long-term memory and propose workflow improvements.
 
@@ -51,8 +58,16 @@ An agent with full access to your PC and accounts must be **more trustworthy tha
 - **Code-enforced policy kernel:** Safety boundaries live in the compiled daemon, never solely in LLM prompts. Every capability has an explicit risk tier, audit log, dry-run/diff preview, and approval gate for external or destructive side effects.
 - **Prompt-injection resilience:** Untrusted external content (Slack messages from others, web pages, PR comments, emails) is strictly separated from trusted user instructions and can never directly unlock high-risk tools.
 
-### 6. Self-Improving Ecosystem
-The agent should get smarter and more capable over time in two safe ways:
+### 6. Evidence Before Claims
+No model can be trusted never to make things up, so `paw` makes an unsupported claim hard to send:
+
+- **Every factual claim points to a source:** a log line, a file and commit, a query result or a message.
+- **Code checks the source** exists and that IDs, numbers and dates match; a second model checks that it supports the claim.
+- **Unsupported claims are removed,** or the reply says they could not be confirmed.
+- **Memory is a hint, not proof.** Anything that can change is checked live.
+
+### 7. Self-Improving Ecosystem
+The agent should get smarter and more capable over time in safe, measured ways. A change to a playbook is kept only if it passes the owner's private test cases:
 
 1. **Workflow & skill synthesis:** Learning your recurring patterns and authoring new plugins, scripts, or memory rules.
 2. **Self-hosted codebase evolution:** Once the core is running, the agent itself works on this very repository — implementing new connectors, fixing bugs, and optimizing subsystems inside isolated worktrees, verified by tests, and merged only after explicit human review.
@@ -67,4 +82,6 @@ The agent should get smarter and more capable over time in two safe ways:
 | **Small core, infinite edges** | The core daemon handles routing, policy, state, memory, and scheduling. Every integration, UI surface, and model is a swappable plugin. |
 | **Polyglot where it helps** | Core daemon & real-time pipelines in **Rust** for speed and safety; plugins and connectors can be written in Rust, Go, Python, or TypeScript over standard RPC/MCP. |
 | **Deterministic safety** | Policy checks, approval tokens, workspace isolation, and secret redaction are enforced programmatically. |
+| **Own the harness, rent the agent** | `paw` owns memory, permissions, approvals, scheduling and evidence checks. Replaceable coding agents and models do the thinking. |
+| **Portable knowledge** | What the agent learns is plain files in a folder you own, useful without `paw`. |
 | **Incremental value** | Every phase must be genuinely useful on its own — never years of abstract framework before real daily utility. |

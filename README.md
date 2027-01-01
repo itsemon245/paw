@@ -2,7 +2,7 @@
 
 A local-first, Linux-native personal AI daemon (`pawd`), CLI (`paw`), and remote capability node (`paw-node`) designed to evolve in two stages:
 
-1. **Immediate Goal (`v0.1`):** A lightweight, 24/7 autonomous workflow agent that monitors your ecosystem, takes safe non-destructive actions in the background, runs isolated coding/testing tasks, and reports progress + asks for 1-tap approvals over remote chat.
+1. **Immediate Goal (`v0.2`):** A work assistant you can trust: it answers questions with evidence, opens small reviewed pull requests, asks before anything sensitive, and remembers what it learns.
 2. **Ultimate Goal (`v1.0+`):** A real-time, low-latency second brain deeply integrated into your Linux desktop (Wayland/Hyprland, PipeWire, voice, webcam perception, and an AR overlay canvas) that continuously learns and eventually runs fully locally.
 
 Once the core runtime and guardrails are live, `paw` itself will be used to help develop, test, and extend this repository through isolated worktrees and PR review.
@@ -13,7 +13,7 @@ Once the core runtime and guardrails are live, `paw` itself will be used to help
 - **Multi-Surface Remote Control:** Interact over Telegram (with inline `[Approve]` / `[Reject]` buttons and slash commands), Discord, Matrix, the local `paw` CLI, or the authenticated HTTP + WebSocket Gateway API (`127.0.0.1:8787`).
 - **Swappable Brain Router with Automatic Fallback:** Route capability profiles (`fast`, `balanced`, `reasoning`, `coding`) across Antigravity CLI (`agy`), Claude Code CLI (`claude`), and OpenAI-compatible HTTP endpoints (frontier APIs or local `llama.cpp` / `vLLM` / Ollama).
 - **Decoupled Native Plugins & Out-of-Process MCP Servers:** Ships with `briefing` (scheduled RSS/Atom/HN/GitHub digests), `slack` (Socket Mode listener + deterministic pre-filter/triage + approval-gated replies), `worktree-runner` (isolated `git worktree` merges, test runs, and Tier 2 push), plus zero-dependency stdio MCP servers (`homelab-health`, `github-monitor`).
-- **Hybrid Memory & Editable Markdown Views:** Combines SQLite FTS5 keyword search with local vector cosine search (Reciprocal Rank Fusion), nightly sleep-pass consolidation, and two-way human-editable Markdown projections under `~/.local/share/paw/memory/`.
+- **Memory You Own:** Facts live in plain Markdown files with their source, last-verified date and earlier values. Relevant facts are added to each job by repeatable rules, and `paw memory eval` scores recall against your own questions.
 - **Code-Enforced Security Kernel:** Deterministic Risk Tiers 0–3, external taint propagation, single-use bound approval tokens, daily spend and step budgets, protected-path guards, and automatic secret redaction across logs, storage, and chat.
 
 ## Quickstart
@@ -39,9 +39,10 @@ For full walkthroughs (including standalone Telegram/Discord/Matrix/Gateway setu
 | Phase / Milestone | Status | Summary |
 | :--- | :--- | :--- |
 | **Phase 0 — Bootstrap & Guardrails** | Done | Rust workspace (`edition = "2024"`), strict Clippy/shortcut bans, `AGENTS.md` + `.agents/rules/`, `paw-harness` drift checks, git hooks, and GitHub Actions CI. |
-| **Phase 1 (`v0.1`) — 24/7 Core & Plugins** | Code Done | `paw-core`, protected `paw-policy`, `paw-store` (SQLite WAL/FTS5), `paw-llm` (`agy`/`claude`/HTTP), `paw-runtime`, `paw-plugins` (native + MCP), `briefing`/`slack`/`worktree-runner`, `deploy/pawd.service`, `deploy/rollout.sh`. Ready for 7-day live soak test. |
-| **Phase 2 (`v0.2`) — Memory, Gateway, Nodes & MCP** | Backend Done | Hybrid FTS5+vector memory, Markdown projections, nightly sleep pass, authenticated HTTP+WS Gateway API, `paw-node` RPC, Discord/Matrix adapters, and `homelab-health`/`github-monitor` MCP servers. Remaining: Android companion app + live self-hosting PR. |
-| **Phases 3–5 (`v0.5`–`v1.0`) — Desktop, Voice, AR, Local ML** | Planned | Hyprland/Wayland/AT-SPI2/PipeWire, local VAD/STT/TTS, webcam/AR `wgpu` overlay, and local GPU inference. |
+| **Phase 1 (`v0.1`) — 24/7 Core & Plugins** | Code Done | `paw-core`, protected `paw-policy`, `paw-store` (SQLite WAL/FTS5), `paw-llm` (`agy`/`claude`/HTTP), `paw-runtime`, `paw-plugins` (native + MCP), `briefing`/`slack`/`worktree-runner`, `deploy/pawd.service`, `deploy/rollout.sh`. The 7-day trial runs in Phase 2, on real work. |
+| **Phase 2 (`v0.2`) — Work Assistant** | **In Progress** | Stage 2.1 memory: done: 19 of 20 owner-confirmed cases pass. Next: sandboxing and the evidence gate, work tools, drafts with a 7-day trial, then the pull request loop. |
+| **Phase 3 (`v0.3`) — Self-Hosting & Ecosystem** | Frozen | Built and maintained: Gateway API, `paw-node`, Discord/Matrix adapters, two MCP servers. New work waits for Phase 2. |
+| **Phases 4–6 (`v0.5`–`v1.0`) — Desktop, Voice, AR, Local ML** | Frozen | Hyprland/Wayland, voice, webcam/AR overlay, and local inference. |
 
 ### Developer Verification
 
@@ -59,7 +60,7 @@ make verify
 | [docs/guides/README.md](docs/guides/README.md) | Guides index and recommended reading order. |
 | [docs/guides/SETUP_AND_ONBOARDING.md](docs/guides/SETUP_AND_ONBOARDING.md) | Installation, `paw init` onboarding, standalone channel/brain/Gateway setup, and `systemd --user` + `deploy/rollout.sh`. |
 | [docs/guides/PLUGINS_AND_MCP.md](docs/guides/PLUGINS_AND_MCP.md) | Built-in plugins (`briefing`, `slack`, `worktree-runner`), MCP servers (`homelab-health`, `github-monitor`), and `paw-tool-call` invocation. |
-| [docs/guides/MEMORY_AND_WORKFLOWS.md](docs/guides/MEMORY_AND_WORKFLOWS.md) | Background jobs, CLI & chat slash commands, cron scheduler, hybrid FTS5+vector memory, and editable Markdown projections. |
+| [docs/guides/MEMORY_AND_WORKFLOWS.md](docs/guides/MEMORY_AND_WORKFLOWS.md) | Background jobs, CLI & chat slash commands, cron scheduler, memory files, recall and recall tests. |
 | [docs/guides/SECURITY_AND_APPROVALS.md](docs/guides/SECURITY_AND_APPROVALS.md) | Risk Tiers 0–3, external taint propagation, bound approval tokens, daily budgets, protected paths, and secret redaction. |
 
 ### Architecture & Governance
@@ -68,11 +69,11 @@ make verify
 | :--- | :--- |
 | [AGENTS.md](AGENTS.md) | Routing map, locked decisions, workspace boundaries, and agent rules (`.agents/rules/`). |
 | [docs/VISION.md](docs/VISION.md) | The ultimate long-term ambition, design philosophy, and target capabilities. |
-| [docs/IMMEDIATE_GOAL.md](docs/IMMEDIATE_GOAL.md) | Scope, workflows, guardrails, and success criteria for the immediate `v0.1` 24/7 agent. |
+| [docs/IMMEDIATE_GOAL.md](docs/IMMEDIATE_GOAL.md) | Scope, design rules, stages and success criteria for the `v0.2` work assistant. |
 | [docs/SPEC.md](docs/SPEC.md) | Technical architecture and implementation spec — built for `v0.1` with clean extension seams for the ultimate vision. |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phased execution plan from `v0.1` daemon through self-hosting, desktop integration, AR, and local LLMs. |
 | [docs/security/README.md](docs/security/README.md) | Security advisory ledger and audit history. |
-| [deploy/README.md](deploy/README.md) | 24/7 `systemd --user` unit setup, atomic rollout/rollback, and soak test checklist. |
+| [deploy/README.md](deploy/README.md) | 24/7 `systemd --user` unit setup, atomic rollout/rollback, and 7-day trial checklist. |
 | [CHECKLIST.md](CHECKLIST.md) | Actionable, ordered implementation checklist to track progress. |
 
 ## Core Design Principles

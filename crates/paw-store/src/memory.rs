@@ -6,6 +6,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::projections::is_file_backed_scope;
 use crate::{Store, StoreError, parse_dt, parse_uuid, row_to_memory_fact};
 
 /// Default vector dimension for the deterministic offline local embedder.
@@ -158,6 +159,8 @@ fn validate_embedding_vector(vector: &[f32]) -> Result<(), StoreError> {
 
 impl Store {
     /// Atomically upsert a redacted memory fact AND persist its embedding vector.
+    ///
+    /// In file-backed scopes a changed value is kept as history, dated by `fact.updated_at`.
     pub fn upsert_memory_with_embedding(
         &mut self,
         fact: &MemoryFact,
@@ -166,6 +169,7 @@ impl Store {
         let scrubbed_scope = self.redactor.redact(&fact.scope);
         let scrubbed_key = self.redactor.redact(&fact.key);
         let scrubbed_content = self.redactor.redact(&fact.content);
+        let scrubbed_source = fact.source.as_deref().map(|s| self.redactor.redact(s));
 
         let (model, vec_owned);
         let slice: &[f32] = if let Some((m, v)) = embedding {
@@ -182,12 +186,30 @@ impl Store {
         let dims = i64::try_from(slice.len()).unwrap_or(0);
 
         let tx = self.conn.transaction()?;
+        if is_file_backed_scope(&scrubbed_scope) {
+            tx.execute(
+                "INSERT INTO memory_fact_history (scope, key, content, replaced_on)
+                 SELECT scope, key, content, ?4 FROM memory_facts
+                 WHERE scope = ?1 AND key = ?2 AND content <> ?3
+                 ON CONFLICT(scope, key, content) DO UPDATE SET
+                   replaced_on = excluded.replaced_on,
+                   in_file = 0",
+                params![
+                    scrubbed_scope,
+                    scrubbed_key,
+                    scrubbed_content,
+                    fact.updated_at.date_naive().to_string(),
+                ],
+            )?;
+        }
         tx.execute(
             "INSERT INTO memory_facts
-             (id, scope, key, content, source_job_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (id, scope, key, content, source_job_id, created_at, updated_at, source, verified_on)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(scope, key) DO UPDATE SET
                content = excluded.content,
+               source = excluded.source,
+               verified_on = excluded.verified_on,
                source_job_id = excluded.source_job_id,
                updated_at = excluded.updated_at",
             params![
@@ -198,6 +220,8 @@ impl Store {
                 fact.source_job_id.map(|id| id.to_string()),
                 fact.created_at.to_rfc3339(),
                 fact.updated_at.to_rfc3339(),
+                scrubbed_source,
+                fact.verified_on.map(|d| d.to_string()),
             ],
         )?;
         let fact_id_str: String = tx.query_row(
@@ -261,7 +285,8 @@ impl Store {
         let mut facts = Vec::new();
         if let Some(s) = scope {
             let mut stmt = self.conn.prepare(
-                "SELECT id, scope, key, content, source_job_id, created_at, updated_at
+                "SELECT id, scope, key, content, source_job_id, created_at, updated_at,
+                        source, verified_on
                  FROM memory_facts WHERE scope = ?1 ORDER BY key ASC, id ASC",
             )?;
             let rows = stmt.query_map(params![s], row_to_memory_fact)?;
@@ -270,7 +295,8 @@ impl Store {
             }
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT id, scope, key, content, source_job_id, created_at, updated_at
+                "SELECT id, scope, key, content, source_job_id, created_at, updated_at,
+                        source, verified_on
                  FROM memory_facts ORDER BY scope ASC, key ASC, id ASC",
             )?;
             let rows = stmt.query_map([], row_to_memory_fact)?;
@@ -322,7 +348,7 @@ impl Store {
         let mut vec_scored: Vec<(Uuid, f32)> = Vec::new();
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.scope, m.key, m.content, m.source_job_id, m.created_at, m.updated_at,
-                    e.vector_blob
+                    m.source, m.verified_on, e.vector_blob
              FROM memory_facts m
              JOIN memory_embeddings e ON e.fact_id = m.id
              WHERE e.model = ?1 AND e.dims = ?2
@@ -331,7 +357,7 @@ impl Store {
         let expected_dims = i64::try_from(query_vec.len()).unwrap_or(0);
         let rows = stmt.query_map(params![target_model, expected_dims], |row| {
             let fact = row_to_memory_fact(row)?;
-            let blob: Vec<u8> = row.get(7)?;
+            let blob: Vec<u8> = row.get(9)?;
             Ok((fact, blob))
         })?;
         for row in rows {
@@ -438,7 +464,7 @@ impl Store {
     /// List jobs updated at or after `since` (used by nightly consolidation).
     pub fn list_jobs_since(&self, since: DateTime<Utc>) -> Result<Vec<paw_core::Job>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at, workspace
              FROM jobs WHERE updated_at >= ?1 ORDER BY updated_at ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![since.to_rfc3339()], crate::row_to_job)?;

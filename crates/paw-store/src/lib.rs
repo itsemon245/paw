@@ -2,13 +2,17 @@
 //! seen-item deduplication, and security audit logs.
 
 mod memory;
+#[cfg(test)]
+mod memory_files_tests;
 mod projections;
+mod recall;
 mod schema;
+mod workspaces;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use paw_core::{
     ApprovalDecision, ApprovalGrant, ApprovalRequest, ApprovalStatus, AuditRecord, Event, Job,
     JobStatus, JobStep, MemoryFact, Redactor, RiskTier, TrustLevel,
@@ -22,10 +26,13 @@ pub use memory::{
     cosine_similarity, decode_vector, encode_vector, sanitize_fts5_query,
 };
 pub use projections::{
-    ImportedProjectionBatch, ProjectionSyncReport, parse_markdown_facts,
-    read_markdown_projections_from_disk, sanitize_project_slug, write_markdown_projections_to_disk,
+    FactRecord, ImportedFact, ImportedProjectionBatch, ProjectionSyncReport, ReplacedValue,
+    parse_markdown_facts, read_markdown_projections_from_disk, sanitize_project_slug,
+    write_markdown_projections_to_disk,
 };
+pub use recall::{RecallAudience, RecallRequest};
 pub use schema::LATEST_SCHEMA_VERSION;
+pub use workspaces::{WORKSPACES_FILE, Workspaces};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -35,6 +42,14 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("invalid persisted value `{value}` for column `{column}`")]
     CorruptData { column: &'static str, value: String },
+    #[error(
+        "memory files `{}` and `{}` are for the same project; merge them into one file",
+        first.display(),
+        second.display()
+    )]
+    DuplicateProjectFiles { first: PathBuf, second: PathBuf },
+    #[error("invalid workspaces.toml: {0}")]
+    InvalidWorkspaces(String),
     #[error("approval `{0}` not found")]
     ApprovalNotFound(Uuid),
     #[error("approval `{0}` cannot transition from `{1:?}`")]
@@ -117,8 +132,9 @@ impl Store {
         let title = self.redactor.redact(&job.title);
         self.conn.execute(
             "INSERT INTO jobs
-             (id, title, status, trust, tainted_by_external, step_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (id, title, status, trust, tainted_by_external, step_count, created_at, updated_at,
+              workspace)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 job.id.to_string(),
                 title,
@@ -128,6 +144,9 @@ impl Store {
                 i64::from(job.step_count),
                 job.created_at.to_rfc3339(),
                 job.updated_at.to_rfc3339(),
+                job.workspace
+                    .as_deref()
+                    .map(|name| self.redactor.redact(name)),
             ],
         )?;
         Ok(())
@@ -136,7 +155,7 @@ impl Store {
     pub fn get_job(&self, id: Uuid) -> Result<Option<Job>, StoreError> {
         self.conn
             .query_row(
-                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at, workspace
                  FROM jobs WHERE id = ?1",
                 params![id.to_string()],
                 row_to_job,
@@ -147,7 +166,7 @@ impl Store {
 
     pub fn list_jobs(&self, limit: usize) -> Result<Vec<Job>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at, workspace
              FROM jobs ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(100)], row_to_job)?;
@@ -238,7 +257,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let interrupted = {
             let mut stmt = tx.prepare(
-                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at, workspace
                  FROM jobs WHERE status = 'running' ORDER BY updated_at ASC",
             )?;
             let rows = stmt.query_map([], row_to_job)?;
@@ -467,36 +486,17 @@ impl Store {
         Ok(())
     }
 
-    /// Insert or update a redacted semantic memory fact indexed automatically by FTS5.
-    pub fn upsert_memory_fact(&self, fact: &MemoryFact) -> Result<(), StoreError> {
-        let scrubbed_scope = self.redactor.redact(&fact.scope);
-        let scrubbed_key = self.redactor.redact(&fact.key);
-        let scrubbed_content = self.redactor.redact(&fact.content);
-        self.conn.execute(
-            "INSERT INTO memory_facts
-             (id, scope, key, content, source_job_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(scope, key) DO UPDATE SET
-                 content = excluded.content,
-                 source_job_id = excluded.source_job_id,
-                 updated_at = excluded.updated_at",
-            params![
-                fact.id.to_string(),
-                scrubbed_scope,
-                scrubbed_key,
-                scrubbed_content,
-                fact.source_job_id.map(|id| id.to_string()),
-                fact.created_at.to_rfc3339(),
-                fact.updated_at.to_rfc3339(),
-            ],
-        )?;
+    /// Insert or update a redacted semantic memory fact, its FTS5 entry and its local embedding.
+    pub fn upsert_memory_fact(&mut self, fact: &MemoryFact) -> Result<(), StoreError> {
+        self.upsert_memory_with_embedding(fact, None)?;
         Ok(())
     }
 
     /// Full-text keyword recall over semantic memory using SQLite FTS5 BM25 ranking.
     pub fn search_memory(&self, query: &str, limit: usize) -> Result<Vec<MemoryFact>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT m.id, m.scope, m.key, m.content, m.source_job_id, m.created_at, m.updated_at
+            "SELECT m.id, m.scope, m.key, m.content, m.source_job_id, m.created_at, m.updated_at,
+                    m.source, m.verified_on
              FROM memory_facts_fts f
              JOIN memory_facts m ON m.rowid = f.rowid
              WHERE memory_facts_fts MATCH ?1
@@ -621,6 +621,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Job, StoreErro
     let step_count_int: i64 = row.get(5)?;
     let created_str: String = row.get(6)?;
     let updated_str: String = row.get(7)?;
+    let workspace: Option<String> = row.get(8)?;
 
     Ok((|| {
         Ok(Job {
@@ -641,6 +642,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Job, StoreErro
             })?,
             created_at: parse_dt("jobs.created_at", &created_str)?,
             updated_at: parse_dt("jobs.updated_at", &updated_str)?,
+            workspace,
         })
     })())
 }
@@ -739,6 +741,13 @@ fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ApprovalG
     })())
 }
 
+fn parse_date(column: &'static str, raw: &str) -> Result<NaiveDate, StoreError> {
+    raw.parse().map_err(|_| StoreError::CorruptData {
+        column,
+        value: raw.to_owned(),
+    })
+}
+
 fn row_to_memory_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MemoryFact, StoreError>> {
     let id_str: String = row.get(0)?;
     let scope: String = row.get(1)?;
@@ -747,6 +756,8 @@ fn row_to_memory_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Memory
     let source_job_opt: Option<String> = row.get(4)?;
     let created_str: String = row.get(5)?;
     let updated_str: String = row.get(6)?;
+    let source: Option<String> = row.get(7)?;
+    let verified_str: Option<String> = row.get(8)?;
 
     Ok((|| {
         let source_job_id = match source_job_opt {
@@ -758,6 +769,10 @@ fn row_to_memory_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Memory
             scope,
             key,
             content,
+            source,
+            verified_on: verified_str
+                .map(|raw| parse_date("memory_facts.verified_on", &raw))
+                .transpose()?,
             source_job_id,
             created_at: parse_dt("memory_facts.created_at", &created_str)?,
             updated_at: parse_dt("memory_facts.updated_at", &updated_str)?,
@@ -886,7 +901,7 @@ mod tests {
     #[test]
     fn fts5_memory_search_and_secret_redaction_work_together() {
         let redactor = Redactor::new(["ultra-secret-token-999".to_owned()]);
-        let store = Store::open_in_memory(redactor).expect("in-memory store");
+        let mut store = Store::open_in_memory(redactor).expect("in-memory store");
         let now = fixed_now();
 
         let fact = MemoryFact {
@@ -895,6 +910,8 @@ mod tests {
             key: "paw_architecture".into(),
             content: "Rust microkernel with Hyprland Wayland overlay; token=ultra-secret-token-999"
                 .into(),
+            source: None,
+            verified_on: None,
             source_job_id: None,
             created_at: now,
             updated_at: now,
@@ -1020,6 +1037,8 @@ mod tests {
             scope: "interests".into(),
             key: "systems_rust".into(),
             content: "Rust async microkernel daemons and Wayland compositors".into(),
+            source: None,
+            verified_on: None,
             source_job_id: None,
             created_at: now,
             updated_at: now,
@@ -1029,6 +1048,8 @@ mod tests {
             scope: "interests".into(),
             key: "cooking".into(),
             content: "Sourdough bread fermentation and espresso extraction".into(),
+            source: None,
+            verified_on: None,
             source_job_id: None,
             created_at: now,
             updated_at: now,
@@ -1055,6 +1076,8 @@ mod tests {
             scope: "project:paw".into(),
             key: "architecture".into(),
             content: "Modular capability host".into(),
+            source: None,
+            verified_on: None,
             source_job_id: None,
             created_at: now,
             updated_at: now,
@@ -1140,6 +1163,8 @@ mod tests {
                 scope: "profile".into(),
                 key: "ghp_SecretToken123456".into(),
                 content: "value".into(),
+                source: None,
+                verified_on: None,
                 source_job_id: None,
                 created_at: now,
                 updated_at: now,

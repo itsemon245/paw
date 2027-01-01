@@ -5,10 +5,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use paw_core::{JobStatus, MemoryFact, Redactor, TrustLevel};
 use paw_store::{
-    DailySummary, ImportedProjectionBatch, ProjectionSyncReport, Store, StoreError,
+    DailySummary, FactRecord, ImportedProjectionBatch, ProjectionSyncReport, Store, StoreError,
     read_markdown_projections_from_disk, write_markdown_projections_to_disk,
 };
 use tokio::sync::Mutex;
+use tracing::info;
 use uuid::Uuid;
 
 use crate::cron::{CronError, CronJobSpec, CronSchedule};
@@ -42,7 +43,7 @@ struct StoreConsolidationOutput {
     jobs_consolidated: usize,
     facts_extracted: usize,
     redacted_summary: String,
-    all_facts: Vec<MemoryFact>,
+    all_facts: Vec<FactRecord>,
     redactor: Redactor,
 }
 
@@ -131,6 +132,8 @@ fn consolidate_in_store(
                 job.status.as_str(),
                 steps.len()
             ),
+            source: None,
+            verified_on: None,
             source_job_id: Some(job.id),
             created_at: now,
             updated_at: now,
@@ -170,6 +173,8 @@ fn consolidate_in_store(
         scope: "episodic".into(),
         key: format!("daily_{day}"),
         content: redacted_summary.clone(),
+        source: None,
+        verified_on: None,
         source_job_id: None,
         created_at: now,
         updated_at: now,
@@ -181,7 +186,7 @@ fn consolidate_in_store(
         jobs_consolidated,
         facts_extracted,
         redacted_summary,
-        all_facts: guard.list_memory_facts(None)?,
+        all_facts: guard.list_fact_records()?,
         redactor: guard.redactor(),
     })
 }
@@ -216,11 +221,19 @@ pub async fn run_memory_consolidation(
     let export_dir = memory_dir.to_path_buf();
     let all_facts = out.all_facts;
     let redactor = out.redactor;
-    let exported = tokio::task::spawn_blocking(move || {
-        write_markdown_projections_to_disk(&export_dir, all_facts, &redactor)
+    let (exported, all_facts) = tokio::task::spawn_blocking(move || {
+        write_markdown_projections_to_disk(&export_dir, &all_facts, &batch, &redactor)
+            .map(|report| (report, all_facts))
     })
     .await
     .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))??;
+    if !exported.skipped_scopes.is_empty() {
+        info!(
+            scopes = ?exported.skipped_scopes,
+            "left memory files alone because they were edited during the pass"
+        );
+    }
+    store.lock().await.mark_exported(&all_facts, &exported)?;
 
     Ok(ConsolidationReport {
         day,

@@ -68,6 +68,20 @@ impl BuiltinHandles {
         }
     }
 
+    /// Workspace configured for jobs that Slack messages start.
+    pub fn slack_workspace(&self) -> Option<String> {
+        #[cfg(feature = "plugin-slack")]
+        {
+            self.slack
+                .as_ref()
+                .and_then(|plugin| plugin.config().workspace.clone())
+        }
+        #[cfg(not(feature = "plugin-slack"))]
+        {
+            None
+        }
+    }
+
     /// Deterministically pre-filter and triage an inbound Slack event if the `slack` plugin is enabled.
     pub fn triage_slack_event(&self, event: &Event) -> SlackEventAction {
         #[cfg(feature = "plugin-slack")]

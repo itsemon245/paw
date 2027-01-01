@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -150,6 +150,10 @@ pub struct Job {
     pub step_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Workspace whose project notes the job may use. Jobs without one rely on the projects named
+    /// in the owner's prompt.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 impl Job {
@@ -164,6 +168,7 @@ impl Job {
             step_count: 0,
             created_at: now,
             updated_at: now,
+            workspace: None,
         }
     }
 }
@@ -266,13 +271,19 @@ pub enum ApprovalDecision {
     Rejected { reason: Option<String> },
 }
 
-/// Persisted semantic memory entry indexed by FTS5.
+/// Semantic memory entry. For file-backed scopes the Markdown line is the master copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryFact {
     pub id: Uuid,
     pub scope: String,
     pub key: String,
     pub content: String,
+    /// Where the fact came from, such as a URL, a note path or a commit.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Last day the fact was checked against its source.
+    #[serde(default)]
+    pub verified_on: Option<NaiveDate>,
     pub source_job_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

@@ -52,7 +52,9 @@ journalctl --user -u pawd.service -f
 ~/.local/bin/paw status
 ```
 
-## 3. Seven-Day Soak Test Checklist
+## 3. Seven-Day Trial Checklist
+
+Run this as part of [stage 2.4](../docs/IMMEDIATE_GOAL.md#stages), on real work.
 
 - Verify `systemctl --user status pawd.service` stays `active (running)` with watchdog heartbeats enabled (`WatchdogSec=30`).
 - Confirm scheduled briefings fire on cron without duplicate items.

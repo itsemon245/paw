@@ -159,14 +159,14 @@ Available endpoints (all `/v1/*` routes require `Authorization: Bearer <PAW_GATE
 | `GET /v1/status` | Daemon status JSON (node, schema, surfaces, plugins, profiles). |
 | `GET /v1/nodes` | Connected remote `paw-node` instances. |
 | `GET /v1/jobs?limit=20` | List recent jobs (max 100). |
-| `POST /v1/jobs` | Queue a new owner job (`{"prompt": "...", "profile": "balanced"}`). |
+| `POST /v1/jobs` | Queue a new owner job (`{"prompt": "...", "profile": "balanced", "workspace": "company"}`). |
 | `GET /v1/jobs/<uuid>` | Fetch job details and step log. |
 | `POST /v1/jobs/<uuid>/cancel` | Cancel a job. |
 | `POST /v1/jobs/<uuid>/steer` | Steer a job (`{"message": "..."}`). |
 | `GET /v1/approvals` | List pending approvals. |
 | `POST /v1/approvals/<uuid>/approve` | Approve (`{"destructive_override": false}`). |
 | `POST /v1/approvals/<uuid>/reject` | Reject (`{"reason": "..."}`). |
-| `GET /v1/memory/search?q=...&limit=10` | Hybrid FTS5 + vector memory search. |
+| `GET /v1/memory/search?q=...&limit=10` | Search facts and job history. |
 | `GET /v1/events/ws` | Authenticated WebSocket stream of live notifications, job cards, and approval cards. |
 
 ### 3.5 Brains & Fallback Profiles (`agy`, `claude`, `openai_compat`)
@@ -241,4 +241,4 @@ Check service logs anytime with:
 journalctl --user -u pawd.service -f
 ```
 
-See [`deploy/README.md`](../../deploy/README.md) for the full 7-day soak test checklist.
+See [`deploy/README.md`](../../deploy/README.md) for the full 7-day trial checklist.

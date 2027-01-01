@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ipc::expand_tilde;
 use crate::types::RiskTier;
 
 #[derive(Debug, Error)]
@@ -39,6 +40,33 @@ pub struct PawConfig {
     pub gateway: GatewayConfig,
     #[serde(default)]
     pub nodes: NodesConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
+}
+
+/// Where memory files live and how many facts a job may receive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Folder holding the Markdown memory files. Defaults to `<state_dir>/memory`.
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// Most facts added to one job's prompt. `0` turns recall off.
+    #[serde(default = "default_recall_limit")]
+    pub recall_limit: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            recall_limit: default_recall_limit(),
+        }
+    }
+}
+
+fn default_recall_limit() -> usize {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +338,14 @@ pub const DEFAULT_CONFIG_PATH: &str = "~/.config/paw/config.toml";
 pub const DEFAULT_ENV_PATH: &str = "~/.config/paw/pawd.env";
 
 impl PawConfig {
+    /// Folder holding the Markdown memory files, with `~/` expanded.
+    pub fn memory_dir(&self) -> PathBuf {
+        match &self.memory.dir {
+            Some(dir) => PathBuf::from(expand_tilde(dir)),
+            None => PathBuf::from(expand_tilde(&self.daemon.state_dir)).join("memory"),
+        }
+    }
+
     /// Load, interpolate `${ENV_VAR}` secrets, and validate a configuration file.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         Self::load_from_path_with_env(path, None)

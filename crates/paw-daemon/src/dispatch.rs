@@ -88,7 +88,7 @@ impl DaemonContext {
             OwnerCommand::Prompt { text } => {
                 self.hub.broadcast_typing().await;
                 match self
-                    .submit_and_spawn_job(&text, None, TrustLevel::OwnerDirect)
+                    .submit_and_spawn_job(&text, None, TrustLevel::OwnerDirect, None)
                     .await
                 {
                     Ok(_) => String::new(),
@@ -104,11 +104,15 @@ impl DaemonContext {
         prompt: &str,
         profile: Option<String>,
         trust: TrustLevel,
+        workspace: Option<String>,
     ) -> anyhow::Result<Job> {
         // Redact before truncating so secrets spanning the 72-char boundary cannot leak partially.
         let redacted_prompt = self.redactor.redact(prompt);
         let title: String = redacted_prompt.chars().take(72).collect();
-        let job = Job::new(title, trust);
+        let job = Job {
+            workspace,
+            ..Job::new(title, trust)
+        };
         self.runtime.store.lock().await.create_job(&job)?;
 
         let selected_profile = profile.unwrap_or_else(|| "balanced".into());
@@ -552,18 +556,14 @@ impl DaemonContext {
         markdown
     }
 
-    /// Run a memory consolidation ("sleep pass") against `<state_dir>/memory`.
+    /// Run a memory consolidation ("sleep pass") against the configured memory folder.
     pub async fn consolidate_memory(
         &self,
         lookback_hours: i64,
     ) -> anyhow::Result<paw_runtime::ConsolidationReport> {
-        let memory_dir = std::path::PathBuf::from(paw_core::expand_tilde(
-            &self.runtime.config.daemon.state_dir,
-        ))
-        .join("memory");
         Ok(paw_runtime::run_memory_consolidation(
             &self.runtime.store,
-            &memory_dir,
+            &self.runtime.config.memory_dir(),
             lookback_hours,
             Utc::now(),
         )
@@ -945,6 +945,7 @@ async fn handle_bus_event(ctx: &Arc<DaemonContext>, event: &paw_core::Event) {
                             &prompt,
                             Some("fast".into()),
                             TrustLevel::ExternalUntrusted,
+                            ctx.builtins.slack_workspace(),
                         )
                         .await
                     {
@@ -965,6 +966,7 @@ async fn handle_bus_event(ctx: &Arc<DaemonContext>, event: &paw_core::Event) {
                         &investigation_prompt,
                         Some("balanced".into()),
                         TrustLevel::ExternalUntrusted,
+                        ctx.builtins.slack_workspace(),
                     )
                     .await
                 {
@@ -1382,6 +1384,7 @@ enabled = ["briefing", "slack", "worktree-runner"]
 [plugins.settings.slack]
 owner_user_id = "U_OWNER"
 watched_channels = ["C_ENG"]
+workspace = "company"
 "#;
             let cfg = PawConfig::parse_and_resolve(cfg_toml, |_| None).expect("parse cfg");
             let mut rt = Runtime::new_in_memory(cfg, Redactor::default()).expect("rt");
@@ -1428,6 +1431,7 @@ watched_channels = ["C_ENG"]
             assert_eq!(jobs.len(), 1);
             assert!(jobs[0].tainted_by_external);
             assert_eq!(jobs[0].trust, TrustLevel::ExternalUntrusted);
+            assert_eq!(jobs[0].workspace.as_deref(), Some("company"));
             assert!(
                 events_log
                     .lock()

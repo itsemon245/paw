@@ -1,6 +1,6 @@
 # Memory & Workflows Guide
 
-`paw` runs durable background jobs, evaluates cron schedules on an internal event bus, and maintains a local hybrid memory store backed by SQLite and human-editable Markdown files.
+`paw` runs durable background jobs, evaluates cron schedules on an internal event bus, and keeps what it knows in Markdown files you can edit.
 
 ---
 
@@ -28,14 +28,15 @@ The `paw` CLI talks to `pawd` over its `0600` Unix socket (`~/.local/state/paw/p
 | Command | Description |
 | :--- | :--- |
 | `paw status` | Show node name, DB schema version, active surfaces, registered plugins, and brain profiles. |
-| `paw run "<prompt>" [-p <profile>]` | Queue a new `OwnerDirect` background job (defaults to the `balanced` profile). |
+| `paw run "<prompt>" [-p <profile>] [-w <workspace>]` | Queue a new `OwnerDirect` background job (defaults to the `balanced` profile). `-w` picks whose project notes it may use. |
 | `paw jobs [-l <limit>]` | List active and recent jobs (default limit: `20`). |
 | `paw logs <job-uuid>` | Print the job header and every recorded step (`step_index`, tool, latency, cost, summary). |
 | `paw cancel <job-uuid>` | Cancel a running, queued, or waiting job. |
 | `paw approve <approval-uuid> [--destructive]` | Approve a pending Tier 2 action (add `--destructive` for Tier 3 overrides). |
 | `paw reject <approval-uuid> [-r "<reason>"]` | Reject a pending approval and cancel its bound job. |
-| `paw memory search "<query>" [-l <limit>]` | Run hybrid FTS5 + vector search over semantic memory (default limit: `10`). |
+| `paw memory search "<query>" [-l <limit>]` | Search facts and job history (default limit: `10`). |
 | `paw memory consolidate` | Trigger an immediate memory consolidation ("sleep pass") and sync Markdown projections. |
+| `paw memory eval <cases.toml> [--memory-dir <dir>] [--min-pass <n>]` | Score which facts are recalled for a private set of real questions. Works without `pawd`. |
 | `paw doctor` | Single-command health check across config, brains, daemon IPC, Gateway, and storage. |
 
 ---
@@ -69,66 +70,113 @@ External untrusted events are never allowed to trigger `briefing.run` or `memory
 
 ---
 
-## 5. Hybrid FTS5 + Vector Memory
+## 5. Memory Files
 
-`paw-store` stores semantic facts in SQLite (`memory_facts`) and indexes them two ways:
+What `paw` knows lives in Markdown files you can read, edit and take elsewhere. They are the master copy; SQLite is only an index rebuilt from them. The folder is `~/.local/share/paw/memory/` by default. To keep it in a private git repository, set:
 
-1. **Full-Text Search (FTS5):** Fast lexical matching over fact scopes, keys, and content.
-2. **Vector Similarity:** Computes a deterministic 128-dimension L2-normalized local embedding (`local-hash-trigram-v1`, 100% offline with zero external model dependencies) for every fact and scores queries by cosine similarity.
-3. **Reciprocal Rank Fusion (RRF):** Combines FTS5 ranks and vector cosine ranks into a single relevance score.
-
-Search memory anytime:
-
-```bash
-paw memory search "rust worktree staging" --limit 5
+```toml
+[memory]
+dir = "~/Projects/paw-memory"
+recall_limit = 5 # most facts added to one job's prompt; 0 turns recall off
 ```
 
-Or via the Gateway API:
+If you use the `briefing` plugin, point its `interests_path` at the same folder.
+
+| File | Scope |
+| :--- | :--- |
+| `profile.md` | `profile` |
+| `people.md` | `people` |
+| `interests.md` | `interests` (used by `briefing`, never added to jobs) |
+| `projects/<slug>.md` | `project:<slug>` (letters, digits, `-`, `_`) |
+| `workspaces.toml` | Which projects may share notes |
+
+New folders are created with mode `0700` and files with `0600`. Symlinks are refused, and so are two files for the same project, such as `Shop.md` and `shop.md`.
+
+### Writing Facts
+
+One fact per line, with optional indented details:
+
+```markdown
+# Project: shop
+
+My own notes are left alone.
+
+- **base_branch**: Pull requests target production
+  - source: https://example.com/docs/branching
+  - verified: 2026-12-20
+  - replaced 2026-12-01: Pull requests target main
+```
+
+- **Change a value** and the old one is kept as `replaced`. A `verified` date older than the change is dropped, because it described the old value.
+- **Remove a line** and the fact is forgotten. Keep the folder in git if you want to get it back.
+- **The nightly pass** moves facts into a block between `<!-- paw:managed:start -->` and `<!-- paw:managed:end -->`. You can edit facts there. Free text inside it is moved below the block.
+- **Your line wins** if the same key is both inside and outside that block.
+- **Secrets are redacted** in both the files and the index.
+
+---
+
+## 6. Recall, Search and Tests
+
+### Workspaces
+
+Workspaces keep one client's notes out of another's work. List them in `workspaces.toml` in the memory folder:
+
+```toml
+company = ["shop", "video"]
+client = ["bank"]
+```
+
+A job only ever sees the project notes of one workspace:
+
+| The job | Project notes it can use |
+| :--- | :--- |
+| `paw run -w company "..."` | `company` only, even if the prompt names another project |
+| The prompt names `shop` | `company`, limited to facts about `shop` |
+| The prompt names `shop` and `bank` | None, because they are in different workspaces |
+| The prompt names no project | None |
+| Started by Slack | The `workspace` in `[plugins.settings.slack]`, or none |
+
+- A project that is not listed stands alone: its notes are used only when you name it.
+- `profile.md` and `people.md` are shared by all your own jobs, so keep client details out of them.
+- Project names made only of everyday words, such as `to-do`, are not recognized in prompts. Use `-w` for those.
+- Mistakes, such as an unknown workspace, show up in the `memory.recall` step of `paw logs`.
+- `paw memory search` is for you and covers every workspace.
+
+### Recall Into Jobs
+
+Before each job, `paw` reads the files and adds the few facts that fit the prompt. `paw logs <job-uuid>` shows which ones were used, in the `memory.recall` step.
+
+- Naming a project in the prompt also limits project facts to that project and to facts that mention it.
+- Jobs that start from outside text, such as a Slack message, get project facts only.
+- Facts are hints. The prompt tells the model to check anything that can change.
+
+### Testing Recall
+
+Keep real questions and the facts they should find in a private file:
+
+```toml
+[[case]]
+id = "base-branch"
+prompt = "which branch should the shop PR target?"
+expect = ["project:shop/base_branch"] # empty means nothing may be recalled
+forbid = []                            # optional
+workspace = "company"                  # optional, as with `paw run -w`
+confirmed = true                       # you checked the expected facts
+```
+
+```bash
+paw memory eval ~/Projects/paw-memory/evals/recall.toml --min-pass 18
+```
+
+### Search
+
+`paw memory search "<query>"` covers facts and job history. It combines SQLite full-text search with a spelling-based similarity score (`local-hash-trigram-v1`), which runs offline but does not understand meaning. The Gateway API offers the same search:
 
 ```bash
 curl -H "Authorization: Bearer $PAW_GATEWAY_TOKEN" \
   "http://127.0.0.1:8787/v1/memory/search?q=rust+staging&limit=5"
 ```
 
-### Memory Consolidation ("Sleep Pass")
+### Nightly Pass
 
-Consolidation runs automatically at `03:00 UTC` or manually via:
-
-```bash
-paw memory consolidate
-```
-
-Each consolidation pass:
-1. Imports any manual edits you made to Markdown files under `~/.local/share/paw/memory/`.
-2. Summarizes recent completed jobs into a persisted daily episodic summary and extracts structured facts.
-3. Exports redacted semantic facts back to the Markdown projection files.
-
----
-
-## 6. Human-Editable Markdown Projections
-
-`paw` keeps human-readable Markdown projections under `~/.local/share/paw/memory/` (`0700` directory, `0600` files, symlinks refused):
-
-- `profile.md` — scope `profile`
-- `interests.md` — scope `interests` (also read by the `briefing` plugin to rank feed items)
-- `people.md` — scope `people`
-- `projects/<slug>.md` — scope `project:<slug>` (sanitized `[a-z0-9_-]`)
-
-### File Format & Editing Rules
-
-Facts use `- **key**: value` bullet lines. `paw` writes synced facts inside a managed block and preserves any freeform notes you write outside it:
-
-```markdown
-# Interests
-
-My freeform notes outside the managed block are always preserved.
-
-- **primary_focus**: Rust systems programming and Linux automation
-
-<!-- paw:managed:start -->
-- **editor**: Neovim
-<!-- paw:managed:end -->
-```
-
-- **Owner edits win:** If you define or update `- **key**: value` outside the `<!-- paw:managed:start -->` / `<!-- paw:managed:end -->` markers, your value takes precedence on the next import (`paw memory consolidate` or nightly sleep pass).
-- **Redaction enforced:** All exported and imported facts pass through `Redactor` so secrets are never written into SQLite or Markdown projections.
+Runs at `03:00 UTC`, or with `paw memory consolidate`. It reads your edits, summarizes the last 24 hours of jobs into the job history, and writes the files back in a tidy form.

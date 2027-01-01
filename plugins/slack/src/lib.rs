@@ -40,6 +40,9 @@ pub struct SlackConfig {
     pub urgent_keywords: Vec<String>,
     #[serde(default = "default_actionable_keywords")]
     pub actionable_keywords: Vec<String>,
+    /// Workspace whose project notes jobs started by this Slack may use. None means no notes.
+    #[serde(default)]
+    pub workspace: Option<String>,
     #[serde(default = "default_api_base")]
     pub api_base: String,
     #[serde(default = "default_timeout_secs")]
@@ -57,6 +60,7 @@ impl Default for SlackConfig {
             watched_keywords: Vec::new(),
             urgent_keywords: default_urgent_keywords(),
             actionable_keywords: default_actionable_keywords(),
+            workspace: None,
             api_base: default_api_base(),
             timeout_secs: default_timeout_secs(),
         }

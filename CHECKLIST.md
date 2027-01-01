@@ -82,11 +82,58 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 ### 1.4 Deployment & 24/7 Soak Test
 - [x] Add `deploy/pawd.service` (`systemd` unit with restart policy & hardened environment)
 - [x] Add `deploy/rollout.sh` (build → `--self-check` → atomic symlink swap → restart → auto-rollback on failed healthcheck)
-- [ ] Run continuously for 7 days in real workflow; tune noise filters, budgets, and prompt templates
+- The 7-day trial moved to stage 2.4, so it runs on real work.
 
 ---
 
-## Phase 2 (`v0.2`): Self-Hosting, Memory & Extensibility
+## Phase 2 (`v0.2`): Work Assistant — Current Priority
+
+Work top to bottom. Do not start a stage before the previous exit check passes. See [docs/IMMEDIATE_GOAL.md](docs/IMMEDIATE_GOAL.md).
+
+### 2.1 Memory
+- [x] Make Markdown files the master copy of semantic facts, with SQLite as a rebuildable index
+- [x] Record source, last-verified date and replaced values for each fact
+- [x] Never recall replaced or removed facts
+- [x] Pass relevant facts into jobs, filtered by project and trust, and record which ones were used
+- [x] Keep company, client and personal projects apart with workspaces
+- [x] Make the memory folder configurable, so it can be a private git repository
+- [x] Add `paw memory eval` to score recall against a private case file
+- [x] Stop keyword search missing facts over word endings and common words
+- [x] Owner confirms 20 real cases; at least 18 recall the right fact
+- [ ] Add a local embedding model if the confirmed cases show keyword search is not enough
+- [ ] Commit memory changes to git after each nightly pass
+- [ ] Flag facts not verified for 90 days and recheck them
+
+### 2.2 Safety and Evidence
+- [ ] Sandbox the `claude` and `agy` executors; allow only tools granted by `paw`
+- [ ] Keep personal facts away from outside text that an owner job reads partway through
+- [ ] Show the full action in approval cards (recipient, text, command, diff)
+- [ ] Record real cost for every backend, so budgets work
+- [ ] Evidence gate: claims carry sources, code verifies them, a second model checks support
+- [ ] Extend the private cases to score answers as well as recall
+
+### 2.3 Work Tools
+- [ ] Read-only log reports over MCP, with sensitive values removed
+- [ ] Read-only repository search over `allowed_repos`
+- [ ] Search over past agent sessions
+- [ ] Apply workspaces to repositories, chats, tickets and logins, not only to notes
+
+### 2.4 Drafts and 7-Day Trial
+- [ ] Answer questions as drafts in the owner's channel, with sources
+- [ ] One "needs you" list for questions, approvals and failures
+- [ ] Turn edited drafts into suggested memory changes
+- [ ] Run for 7 days of real use; tune noise filters, budgets and prompts
+
+### 2.5 Pull Request Loop
+- [ ] Worktree fix, repository review skill, fix findings, open PR, fix CI; at most 3 rounds
+- [ ] Turn PR review comments into suggested playbook changes
+
+### 2.6 Always On
+- [ ] Separate host, read-only accounts and API key, approved by the system owners
+
+---
+
+## Phase 3 (`v0.3`): Self-Hosting & Extensibility — Frozen
 
 - [ ] Register this repository in `allowed_repos` with `protected` path rules enabled
 - [ ] Complete first end-to-end self-improvement PR authored by the agent in an isolated worktree (passes `fmt` + `clippy` + `test`, merged by human)
@@ -100,7 +147,7 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 
 ---
 
-## Phase 3 (`v0.5`): Linux Desktop Nervous System & Voice
+## Phase 4 (`v0.5`): Linux Desktop Nervous System & Voice — Frozen
 
 - [ ] Build `node:desktop` daemon connecting to `pawd`
 - [ ] Hyprland IPC (`socket2.sock`) `EventSource` + window/workspace inspection tools
@@ -112,7 +159,7 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 
 ---
 
-## Phase 4 (`v0.8`): Webcam Perception & AR Virtual Canvas
+## Phase 5 (`v0.8`): Webcam Perception & AR Virtual Canvas — Frozen
 
 - [ ] Webcam capture + local ONNX/MediaPipe hand, gaze, and presence pipeline
 - [ ] GPU-accelerated `wgpu` + `wlr-layer-shell` click-through AR overlay canvas
@@ -121,7 +168,7 @@ Track progress top-to-bottom. Each section maps directly to [docs/ROADMAP.md](do
 
 ---
 
-## Phase 5 (`v1.0`): Local-First Brain & Continuous Learning
+## Phase 6 (`v1.0`): Local-First Brain & Continuous Learning
 
 - [ ] Move `fast`, `embed`, and vision-perception profiles to 100% local inference
 - [ ] Build replay/eval benchmark suite from redacted historical jobs to benchmark local models

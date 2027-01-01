@@ -763,6 +763,16 @@ pub fn run_doctor(socket_override: Option<&str>, config_override: Option<&Path>)
     }
 }
 
+/// Load the given or default configuration, or built-in defaults when none was ever created.
+pub fn load_config_or_default(config_override: Option<&Path>) -> Result<PawConfig> {
+    let (config_path, env_path) = resolve_config_and_env_paths(config_override);
+    let Some(config_path) = config_path else {
+        return Ok(PawConfig::default());
+    };
+    PawConfig::load_from_path_with_env(&config_path, env_path.as_deref())
+        .with_context(|| format!("failed to load {}", config_path.display()))
+}
+
 fn resolve_config_and_env_paths(
     config_override: Option<&Path>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {

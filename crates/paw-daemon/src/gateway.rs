@@ -219,6 +219,8 @@ struct CreateJobBody {
     prompt: String,
     #[serde(default)]
     profile: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,13 +295,22 @@ async fn handle_list_jobs(req: &HttpRequest, ctx: &Arc<DaemonContext>) -> HttpRe
 
 async fn handle_create_job(req: &HttpRequest, ctx: &Arc<DaemonContext>) -> HttpResponse {
     let Ok(body) = serde_json::from_slice::<CreateJobBody>(&req.body) else {
-        return HttpResponse::error(400, "Bad Request", "expected JSON `{prompt, profile?}`");
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "expected JSON `{prompt, profile?, workspace?}`",
+        );
     };
     if body.prompt.trim().is_empty() {
         return HttpResponse::error(400, "Bad Request", "prompt cannot be empty");
     }
     match ctx
-        .submit_and_spawn_job(&body.prompt, body.profile, TrustLevel::OwnerDirect)
+        .submit_and_spawn_job(
+            &body.prompt,
+            body.profile,
+            TrustLevel::OwnerDirect,
+            body.workspace,
+        )
         .await
     {
         Ok(job) => HttpResponse::json(201, "Created", &json!({ "job": job })),
@@ -988,6 +999,8 @@ mod tests {
                     scope: "profile".into(),
                     key: "os".into(),
                     content: "Arch Linux with Hyprland".into(),
+                    source: None,
+                    verified_on: None,
                     source_job_id: None,
                     created_at: Utc::now(),
                     updated_at: Utc::now(),
