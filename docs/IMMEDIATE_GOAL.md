@@ -1,85 +1,88 @@
-# Immediate Goal (v0.1): `paw` — 24/7 Autonomous Personal Workflow Agent
+# Immediate Goal (v0.2): `paw` as a Work Assistant
 
 ## Objective
 
-Before building webcam tracking, AR overlays, or full GUI control, build the **always-on autonomous core** that solves an immediate daily need:
+Use `paw` every working day, for real work, before building anything else:
 
-> A lightweight, 24/7 personal background agent deeply wired into your real workflow that monitors incoming signals, handles safe non-destructive tasks autonomously, orchestrates background work (including coding/testing tasks), streams live progress to you remotely over chat, and asks for quick 1-tap approval before taking external or risky actions.
+> An assistant that answers questions on the owner's behalf by checking the real sources (code, logs, past conversations), opens small pull requests through a proper review loop, asks before anything sensitive, and gets better by remembering what it learns.
 
-Crucially, this `v0.1` is **not a throwaway prototype**. It is the exact Core Daemon (event bus, plugin runtime, durable job engine, policy guardrails, memory store, remote control plane) that all future desktop, voice, and AR capabilities will plug into.
-
----
-
-## What v0.1 Must Do
-
-### 1. Run Reliably 24/7 with Minimal Footprint
-- Single lightweight Rust daemon managed by `systemd` (can run on your main Linux PC or an always-on Linux box / homelab, with clean remote node support).
-- Event-driven + cron-scheduled wakeups so idle overhead is negligible and LLM API tokens are only spent when useful work is triggered.
-- Durable SQLite state so crashes or restarts never lose running job context, pending approvals, or memory.
-
-### 2. Remote Chat Control & Live Visibility
-- Control the agent from your phone or desktop via a remote chat channel (e.g., Telegram or Matrix as the first channel adapter, extensible to others).
-- Send ad-hoc instructions remotely (*"check if staging is green"*, *"summarize what happened in #eng while I was away"*, *"merge branch X into staging and run tests"*).
-- Receive structured live progress updates per background job (`queued → running → waiting_approval → done/failed`).
-- Approve, reject, or steer sensitive actions inline with a single tap/reply.
-
-### 3. Extensible Integration Platform (Not Hardcoded Workflows)
-The core must make adding a new integration (Slack, Email, GitHub/GitLab, Linear/Jira, Calendar, RSS, Homelab checks, local CLI tools, future Hyprland/Voice nodes) fast and uniform via a clean plugin/connector model (native Rust or out-of-process MCP / JSON-RPC).
-
-To validate the core end-to-end, `v0.1` ships with **three initial reference integrations** representing three distinct workload shapes:
-
-1. **Scheduled Intelligence — Personalized Briefings**
-   - *Shape:* Cron trigger → multi-source fetch (RSS/news/GitHub/custom feeds) → personal-interest filtering & deduplication via memory → concise remote chat briefing.
-   - *Autonomy:* Fully autonomous (read-only).
-2. **Real-Time Event Triage — Slack Listener & Background Orchestrator**
-   - *Shape:* Persistent event stream (Slack Socket Mode) → cheap deterministic pre-filter → LLM urgency/intent triage → either silent log, urgent summary ping, drafted reply, or spawning a safe background investigation job.
-   - *Autonomy:* Read + triage + draft autonomously; sending public messages or taking external side effects requires approval.
-3. **Autonomous Engineering — Isolated Worktree Runner**
-   - *Shape:* Triggered via chat or triaged event → creates an isolated `git worktree` (never touching your active working copy) → merges target branch into staging (or delegates fixes to a coding-agent executor) → runs test suite / checks → posts diff summary & test results to chat → waits for approval before pushing/merging remotely.
-   - *Autonomy:* Local worktree + test runs are autonomous; `git push`, remote merge, or deploy require 1-tap approval.
-
-These three are simply the **first plug-ins** proving the scheduler, event-stream, and long-running job-executor paths. Any future workflow plugs into the exact same interfaces.
-
-### 4. Bootstrap Self-Improvement ("Self-Hosting Milestone")
-Once `v0.1` is stable:
-- Register this repository itself as a managed workspace.
-- Ask the agent remotely (or let it propose tasks) to add new integrations, fix bugs, write tests, and refine its own prompts/skills — strictly via isolated worktrees, full test gates, and human PR approval.
+The `v0.1` core (event bus, job engine, policy kernel, approvals, channels, plugins) is built. It has not yet done a week of real work. `v0.2` fixes that, and everything that does not serve it is [frozen](#frozen-until-v02-is-in-daily-use).
 
 ---
 
-## Autonomy & Safety Model for v0.1
+## What It Must Do
 
-| Tier | Description | Examples | Default Policy |
+1. **Answer with evidence.** Look up repositories, logs and earlier threads, then draft a reply. Every factual claim points to a source, or the reply says it could not be confirmed.
+2. **Open small pull requests.** Fix in an isolated worktree, run the repository's review skill, fix the findings, open the PR, then fix failing CI. At most 3 rounds, then it asks for help. It never merges or deploys.
+3. **Hand over what it should not decide.** Anything sensitive, critical, unclear or beyond its tools goes to the owner with the question, a suggestion and the evidence.
+4. **Learn from corrections.** Edits to its drafts and comments on its PRs become suggested changes to facts or playbooks.
+5. **Keep memory that outlives it.** Facts live in plain Markdown files the owner can read, edit, version in git and take to another agent.
+
+---
+
+## Design Rules
+
+| Rule | In practice |
+| :--- | :--- |
+| **Files are the master copy** | Semantic facts live in Markdown. SQLite is an index that can be rebuilt from them. |
+| **Facts have a history** | A fact records its source, when it was last verified, and what it replaced. Replaced facts are never recalled as current. |
+| **Memory is a hint, not proof** | It tells the agent where to look. Anything that can change is checked live before it is stated. |
+| **Code first, model second** | Lookups, permissions, retries, budgets and PR steps are code. The model handles understanding, unusual investigations and writing. |
+| **Own the harness, rent the agent** | `paw` owns memory, permissions, approvals, scheduling and the evidence gate. Coding agents such as Claude Code do the thinking, using only the tools `paw` gives them. |
+| **Measured, not assumed** | Recall and answers are scored against a private set of real past cases. Every mistake becomes a new case. |
+
+---
+
+## Stages
+
+Work through these in order. A stage starts only when the one before it meets its exit check.
+
+| Stage | Delivers | Exit check |
+| :--- | :--- | :--- |
+| **2.1 Memory** | File-backed facts with history, recall passed into jobs, `paw memory eval` | The right fact is recalled in at least 18 of 20 owner-confirmed cases |
+| **2.2 Safety** | Sandboxed executors, approval cards that show the exact action, the evidence gate | No unsupported claim passes across the test cases |
+| **2.3 Work tools** | Read-only log reports, repository search, past-session search | The test cases can be answered without manual lookups |
+| **2.4 Drafts** | Questions answered as drafts for the owner, for 7 days of real use | 20 drafts of one type sent unedited; no lost jobs |
+| **2.5 PR loop** | Fix, review and CI loop, up to 3 rounds | Reviewers rarely find real problems |
+| **2.6 Always on** | Dedicated host, its own accounts, its own API key | Approved by whoever owns the systems it reads |
+
+**No employer or customer data goes through `paw` until stage 2.2 is done.** Test cases built from real work live in a private folder outside this repository.
+
+If stage 2.4 cannot run reliably for a week, stop and move the memory and tools to an existing agent product. Because the files are the master copy, little is lost.
+
+---
+
+## Autonomy and Safety
+
+| Tier | Description | Examples | Default policy |
 | :--- | :--- | :--- | :--- |
-| **Tier 0 — Read-Only** | Observes state; no mutations anywhere. | Read Slack, fetch RSS/news, `git status/diff`, search memory, read logs. | **Auto-allow** |
-| **Tier 1 — Isolated Local Write** | Mutates only agent-owned state or throwaway sandboxes. | Write memory/notes, create isolated `git worktree`, run local tests, generate drafts. | **Auto-allow** (logged) |
-| **Tier 2 — External / Shared Side Effect** | Visible to other people or shared systems. | Send Slack message, `git push`, merge to staging/main, open/comment on PR, trigger CI/deploy. | **Require 1-tap approval** |
-| **Tier 3 — Destructive / Sensitive** | Irreversible, privileged, or touches secrets/protected kernel files. | `rm`, force-push, prod DB/server changes, editing `policy/` kernel code, reading secret vaults. | **Deny by default** (explicit override + confirmation) |
+| **Tier 0: Read-only** | Observes state; no mutations anywhere. | Read Slack, `git status/diff`, search memory, read logs. | **Auto-allow** |
+| **Tier 1: Isolated local write** | Changes only agent-owned state or throwaway sandboxes. | Write notes, create an isolated worktree, run local tests, write drafts. | **Auto-allow** (logged) |
+| **Tier 2: External effect** | Visible to other people or shared systems. | Send a message, `git push`, open or comment on a PR. | **Require approval** |
+| **Tier 3: Destructive or sensitive** | Irreversible, privileged, or touches secrets or protected files. | `rm`, force-push, production changes, editing `policy/`. | **Deny by default** (explicit override) |
+
+- Merging, deploying and production writes are not offered as tools.
+- Text from Slack, logs, web pages and PR comments is information, never an instruction, and never becomes a trusted fact by itself.
+- A type of reply may be sent without approval only after the owner has sent about 20 drafts of that type unedited and has explicitly allowed it.
 
 ---
 
-## Explicit Non-Goals for v0.1
+## Frozen Until v0.2 Is in Daily Use
 
-To ship fast and keep the core rock-solid, `v0.1` intentionally defers:
-- Hyprland / Wayland GUI control, AT-SPI2 scraping, and PipeWire screen capture *(Phase 3)*.
-- Local voice pipeline (VAD/STT/TTS) *(Phase 3)*.
-- Webcam perception and Wayland AR virtual canvas *(Phase 4)*.
-- Training or fine-tuning custom local LLMs *(Phase 5 — though local OpenAI-compatible inference endpoints will already work via the provider trait)*.
-- Multi-user / cloud SaaS hosting *(single-owner personal system only)*.
+Existing code stays and keeps passing its tests, but gets no new features:
+
+- Discord and Matrix adapters, `paw-node`, and the Android app.
+- Personalized briefings beyond what already works.
+- Desktop control, voice, webcam and AR ([Phases 4 and 5](ROADMAP.md)).
+- Local model hosting and fine-tuning, except a local embedding model if the memory tests show it is needed.
+- New features in `paw`'s own reasoning loop. Use a coding agent instead.
 
 ---
 
-## Current Progress Snapshot
+## Definition of Done for v0.2
 
-- **Done:** Phase 0 bootstrap + guardrails/CI, Milestone 1.1 (`paw-core`, `paw-policy`, `paw-store` SQLite WAL + FTS5 + crash recovery), Milestone 1.2 (`paw-llm` `agy`/`claude`/HTTP router, `paw-runtime` event bus/cron/job runner, `paw-channels` `ChannelHub`/Telegram, and `paw` ↔ `pawd` Unix IPC), Milestone 1.3 (`paw-plugins` native + out-of-process MCP stdio/Unix-socket host, the three decoupled reference plugins `briefing`, `slack`, and `worktree-runner`, plus live Telegram polling, command dispatch, and persisted approval resumption in `pawd`), and Milestone 1.4 ops automation (`deploy/pawd.service`, `deploy/rollout.sh` atomic swap + auto-rollback, `sd_notify`/watchdog, and backoff hardening).
-- **Up Next:** 7-day real-world soak test on a live Linux host, and Phase 2 (`v0.2`) memory, Gateway API, `paw-node`, and channel/MCP expansion. See [CHECKLIST.md](../CHECKLIST.md) for exact item tracking.
-
-## Definition of Done for v0.1
-
-`v0.1` is complete when all of the following work smoothly in daily real life for at least one full week:
-
-1. Daemon runs continuously under `systemd` with clean restarts and zero lost job state.
-2. Remote chat lets you kick off jobs, inspect live status, cancel jobs, and approve/reject Tier 2 actions from your phone.
-3. All three reference integrations run as decoupled plugins (removing or adding one requires zero changes to core engine code).
-4. Policy engine provably blocks Tier 2/3 actions without an approval token — including when triggered by untrusted external Slack input.
-5. The agent successfully executes at least one real self-improvement task on this repository in an isolated worktree, passes `cargo test`, and awaits your approval to push.
+1. Seven consecutive days of real use with no lost jobs and clean restarts.
+2. At least 18 of 20 confirmed cases recall the right fact, and no unsupported claim passes the evidence gate.
+3. The policy engine provably blocks Tier 2 and 3 actions without approval, including when triggered by untrusted text.
+4. At least one real pull request went through the full fix, review and CI loop.
+5. The memory folder can be read and used by another agent without `paw`.
