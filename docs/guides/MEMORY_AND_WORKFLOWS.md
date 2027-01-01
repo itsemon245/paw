@@ -28,7 +28,7 @@ The `paw` CLI talks to `pawd` over its `0600` Unix socket (`~/.local/state/paw/p
 | Command | Description |
 | :--- | :--- |
 | `paw status` | Show node name, DB schema version, active surfaces, registered plugins, and brain profiles. |
-| `paw run "<prompt>" [-p <profile>]` | Queue a new `OwnerDirect` background job (defaults to the `balanced` profile). |
+| `paw run "<prompt>" [-p <profile>] [-w <workspace>]` | Queue a new `OwnerDirect` background job (defaults to the `balanced` profile). `-w` picks whose project notes it may use. |
 | `paw jobs [-l <limit>]` | List active and recent jobs (default limit: `20`). |
 | `paw logs <job-uuid>` | Print the job header and every recorded step (`step_index`, tool, latency, cost, summary). |
 | `paw cancel <job-uuid>` | Cancel a running, queued, or waiting job. |
@@ -87,9 +87,10 @@ If you use the `briefing` plugin, point its `interests_path` at the same folder.
 | `profile.md` | `profile` |
 | `people.md` | `people` |
 | `interests.md` | `interests` (used by `briefing`, never added to jobs) |
-| `projects/<slug>.md` | `project:<slug>` (`[a-z0-9_-]`) |
+| `projects/<slug>.md` | `project:<slug>` (letters, digits, `-`, `_`) |
+| `workspaces.toml` | Which projects may share notes |
 
-New folders are created with mode `0700` and files with `0600`. Symlinks are refused.
+New folders are created with mode `0700` and files with `0600`. Symlinks are refused, and so are two files for the same project, such as `Shop.md` and `shop.md`.
 
 ### Writing Facts
 
@@ -116,11 +117,36 @@ My own notes are left alone.
 
 ## 6. Recall, Search and Tests
 
+### Workspaces
+
+Workspaces keep one client's notes out of another's work. List them in `workspaces.toml` in the memory folder:
+
+```toml
+company = ["shop", "video"]
+client = ["bank"]
+```
+
+A job only ever sees the project notes of one workspace:
+
+| The job | Project notes it can use |
+| :--- | :--- |
+| `paw run -w company "..."` | `company` only, even if the prompt names another project |
+| The prompt names `shop` | `company`, limited to facts about `shop` |
+| The prompt names `shop` and `bank` | None, because they are in different workspaces |
+| The prompt names no project | None |
+| Started by Slack | The `workspace` in `[plugins.settings.slack]`, or none |
+
+- A project that is not listed stands alone: its notes are used only when you name it.
+- `profile.md` and `people.md` are shared by all your own jobs, so keep client details out of them.
+- Project names made only of everyday words, such as `to-do`, are not recognized in prompts. Use `-w` for those.
+- Mistakes, such as an unknown workspace, show up in the `memory.recall` step of `paw logs`.
+- `paw memory search` is for you and covers every workspace.
+
 ### Recall Into Jobs
 
 Before each job, `paw` reads the files and adds the few facts that fit the prompt. `paw logs <job-uuid>` shows which ones were used, in the `memory.recall` step.
 
-- Naming a project in the prompt limits project facts to that project and to facts that mention it.
+- Naming a project in the prompt also limits project facts to that project and to facts that mention it.
 - Jobs that start from outside text, such as a Slack message, get project facts only.
 - Facts are hints. The prompt tells the model to check anything that can change.
 
@@ -134,6 +160,7 @@ id = "base-branch"
 prompt = "which branch should the shop PR target?"
 expect = ["project:shop/base_branch"] # empty means nothing may be recalled
 forbid = []                            # optional
+workspace = "company"                  # optional, as with `paw run -w`
 confirmed = true                       # you checked the expected facts
 ```
 

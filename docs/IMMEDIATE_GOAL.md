@@ -39,7 +39,7 @@ Work through these in order. A stage starts only when the one before it meets it
 
 | Stage | Delivers | Exit check |
 | :--- | :--- | :--- |
-| **2.1 Memory** | File-backed facts with history, recall passed into jobs, `paw memory eval` | The right fact is recalled in at least 18 of 20 owner-confirmed cases |
+| **2.1 Memory** | File-backed facts with history, separate workspaces, recall passed into jobs, `paw memory eval` | The right fact is recalled in at least 18 of 20 owner-confirmed cases |
 | **2.2 Safety** | Sandboxed executors, approval cards that show the exact action, the evidence gate | No unsupported claim passes across the test cases |
 | **2.3 Work tools** | Read-only log reports, repository search, past-session search | The test cases can be answered without manual lookups |
 | **2.4 Drafts** | Questions answered as drafts for the owner, for 7 days of real use | 20 drafts of one type sent unedited; no lost jobs |

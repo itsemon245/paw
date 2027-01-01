@@ -48,6 +48,7 @@ This roadmap sequences the project so every milestone delivers real daily utilit
 - Markdown files are the master copy of semantic facts; SQLite is a rebuildable index.
 - Facts carry a source, a last-verified date and their replaced values. Replaced and removed facts are never recalled.
 - Jobs receive the few facts relevant to their prompt, filtered by project and by trust.
+- Workspaces keep company, client and personal project facts apart.
 - `paw memory eval` scores recall against a private case file.
 
 **Exit criteria:** The right fact is recalled in at least 18 of 20 owner-confirmed cases.

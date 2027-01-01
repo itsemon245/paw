@@ -95,10 +95,11 @@ Work top to bottom. Do not start a stage before the previous exit check passes. 
 - [x] Record source, last-verified date and replaced values for each fact
 - [x] Never recall replaced or removed facts
 - [x] Pass relevant facts into jobs, filtered by project and trust, and record which ones were used
+- [x] Keep company, client and personal projects apart with workspaces
 - [x] Make the memory folder configurable, so it can be a private git repository
 - [x] Add `paw memory eval` to score recall against a private case file
 - [x] Stop keyword search missing facts over word endings and common words
-- [ ] Owner confirms 20 real cases; at least 18 recall the right fact
+- [x] Owner confirms 20 real cases; at least 18 recall the right fact
 - [ ] Add a local embedding model if the confirmed cases show keyword search is not enough
 - [ ] Commit memory changes to git after each nightly pass
 - [ ] Flag facts not verified for 90 days and recheck them
@@ -115,6 +116,7 @@ Work top to bottom. Do not start a stage before the previous exit check passes. 
 - [ ] Read-only log reports over MCP, with sensitive values removed
 - [ ] Read-only repository search over `allowed_repos`
 - [ ] Search over past agent sessions
+- [ ] Apply workspaces to repositories, chats, tickets and logins, not only to notes
 
 ### 2.4 Drafts and 7-Day Trial
 - [ ] Answer questions as drafts in the owner's channel, with sources

@@ -16,7 +16,7 @@ nav = [
     ]},
     { "Architecture" = [
         { "Vision" = "VISION.md" },
-        { "v0.1 Scope" = "IMMEDIATE_GOAL.md" },
+        { "Immediate Goal" = "IMMEDIATE_GOAL.md" },
         { "Technical Spec" = "SPEC.md" },
         { "Roadmap" = "ROADMAP.md" },
     ]},

@@ -1,6 +1,6 @@
 # Technical Specification: Modular Core & v0.1 Architecture
 
-This document defines the architecture for achieving the [Immediate Goal](IMMEDIATE_GOAL.md) (`v0.1`) while establishing the exact modular boundaries needed to grow into the [Ultimate Vision](VISION.md) without rewriting the core.
+This document defines the architecture for achieving the [Immediate Goal](IMMEDIATE_GOAL.md) while establishing the exact modular boundaries needed to grow into the [Ultimate Vision](VISION.md) without rewriting the core.
 
 ---
 
@@ -206,11 +206,14 @@ A fact is one line with optional details: `source`, `verified` (a date) and `rep
 - Changing a value keeps the old one as `replaced` and drops a `verified` date that is older than the change.
 - Removing a line or file removes the fact from the index. A missing memory folder changes nothing.
 - Replaced values are never recalled or returned by search.
+- A file edited while the nightly pass is running is left alone until the next pass.
+- Two files for the same project are refused, because edits in one could be lost.
 
 ### Recall Into Jobs
 Before a job starts, `JobRunner` refreshes the index from the files and adds at most `recall_limit` relevant facts to the prompt, with their source and last-verified date. The facts used are recorded as a `memory.recall` step.
 
 - **Rule-based and repeatable:** the score counts shared word roots, weighted by how rare they are and whether they name the fact. Weak matches are dropped, so a job may receive nothing.
+- **Workspace filter:** project facts come from one workspace only, listed in `workspaces.toml` in the memory folder. A job uses the workspace it was given, or else the one that holds every project its owner names. If that is not certain, it gets no project facts. Outside text never decides the workspace; its source is configured with one. An unlisted project stands alone.
 - **Project filter:** naming a project limits project facts to it and to facts that mention it.
 - **Trust filter:** jobs that start from outside text receive project facts only, never `profile` or `people`. An owner job that reads outside text later keeps the facts it already has; stage 2.2 closes that gap. Episodic records, which may contain outside text, are never recalled.
 - **Known limit:** words with the same meaning but a different root are not matched. A local embedding model is added if the owner's confirmed cases need it.

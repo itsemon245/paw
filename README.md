@@ -40,7 +40,7 @@ For full walkthroughs (including standalone Telegram/Discord/Matrix/Gateway setu
 | :--- | :--- | :--- |
 | **Phase 0 — Bootstrap & Guardrails** | Done | Rust workspace (`edition = "2024"`), strict Clippy/shortcut bans, `AGENTS.md` + `.agents/rules/`, `paw-harness` drift checks, git hooks, and GitHub Actions CI. |
 | **Phase 1 (`v0.1`) — 24/7 Core & Plugins** | Code Done | `paw-core`, protected `paw-policy`, `paw-store` (SQLite WAL/FTS5), `paw-llm` (`agy`/`claude`/HTTP), `paw-runtime`, `paw-plugins` (native + MCP), `briefing`/`slack`/`worktree-runner`, `deploy/pawd.service`, `deploy/rollout.sh`. The 7-day trial runs in Phase 2, on real work. |
-| **Phase 2 (`v0.2`) — Work Assistant** | **In Progress** | Stage 2.1 memory: code done, test cases awaiting owner confirmation. Next: sandboxing and the evidence gate, work tools, drafts with a 7-day trial, then the pull request loop. |
+| **Phase 2 (`v0.2`) — Work Assistant** | **In Progress** | Stage 2.1 memory: done: 19 of 20 owner-confirmed cases pass. Next: sandboxing and the evidence gate, work tools, drafts with a 7-day trial, then the pull request loop. |
 | **Phase 3 (`v0.3`) — Self-Hosting & Ecosystem** | Frozen | Built and maintained: Gateway API, `paw-node`, Discord/Matrix adapters, two MCP servers. New work waits for Phase 2. |
 | **Phases 4–6 (`v0.5`–`v1.0`) — Desktop, Voice, AR, Local ML** | Frozen | Hyprland/Wayland, voice, webcam/AR overlay, and local inference. |
 
@@ -73,7 +73,7 @@ make verify
 | [docs/SPEC.md](docs/SPEC.md) | Technical architecture and implementation spec — built for `v0.1` with clean extension seams for the ultimate vision. |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phased execution plan from `v0.1` daemon through self-hosting, desktop integration, AR, and local LLMs. |
 | [docs/security/README.md](docs/security/README.md) | Security advisory ledger and audit history. |
-| [deploy/README.md](deploy/README.md) | 24/7 `systemd --user` unit setup, atomic rollout/rollback, and soak test checklist. |
+| [deploy/README.md](deploy/README.md) | 24/7 `systemd --user` unit setup, atomic rollout/rollback, and 7-day trial checklist. |
 | [CHECKLIST.md](CHECKLIST.md) | Actionable, ordered implementation checklist to track progress. |
 
 ## Core Design Principles

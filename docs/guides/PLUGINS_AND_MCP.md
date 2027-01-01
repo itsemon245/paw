@@ -103,6 +103,7 @@ owner_user_id = "U01234567"
 watched_channels = ["C01234567"]
 muted_channels = []
 watched_keywords = ["paw", "staging"]
+workspace = "company" # whose project notes these jobs may use; none if left out
 ```
 
 ---
