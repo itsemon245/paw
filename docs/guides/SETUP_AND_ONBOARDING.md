@@ -166,7 +166,7 @@ Available endpoints (all `/v1/*` routes require `Authorization: Bearer <PAW_GATE
 | `GET /v1/approvals` | List pending approvals. |
 | `POST /v1/approvals/<uuid>/approve` | Approve (`{"destructive_override": false}`). |
 | `POST /v1/approvals/<uuid>/reject` | Reject (`{"reason": "..."}`). |
-| `GET /v1/memory/search?q=...&limit=10` | Hybrid FTS5 + vector memory search. |
+| `GET /v1/memory/search?q=...&limit=10` | Search facts and job history. |
 | `GET /v1/events/ws` | Authenticated WebSocket stream of live notifications, job cards, and approval cards. |
 
 ### 3.5 Brains & Fallback Profiles (`agy`, `claude`, `openai_compat`)

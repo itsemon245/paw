@@ -50,7 +50,7 @@ The system follows a **Microkernel + Nodes + Plugins** design:
 
 ### Why Rust for the Core?
 1. **Tiny 24/7 footprint:** Idle daemon runs in ~10–25 MB RAM as a single static-ish binary under `systemd`.
-2. **Future-proof for real-time desktop/AR:** When Phase 3–4 adds PipeWire DMA-BUF, Wayland `smithay-client-toolkit`, `wgpu`, `uinput`, and native bindings to `whisper.cpp` / `llama.cpp` / ONNX Runtime, they live natively in the same language with no CGO or GC pause jitter.
+2. **Future-proof for real-time desktop/AR:** When Phases 4–5 add PipeWire DMA-BUF, Wayland `smithay-client-toolkit`, `wgpu`, `uinput`, and native bindings to `whisper.cpp` / `llama.cpp` / ONNX Runtime, they live natively in the same language with no CGO or GC pause jitter.
 3. **Polyglot edges:** Because out-of-process plugins speak MCP / JSON-RPC, quick integrations or ML experiments can still be written in Go, Python, or TypeScript anytime.
 
 ---
@@ -189,16 +189,33 @@ Every non-trivial task becomes a persisted `Job`:
 
 ---
 
-## 4. Memory Subsystem (v0.1 Foundation → Second Brain)
+## 4. Memory Subsystem
 
-Stored locally in **SQLite** (WAL mode) with **FTS5** (keyword search) + **`sqlite-vec`** (vector embeddings), paired with **human-readable Markdown projections** in `~/.local/share/paw/memory/`:
+Semantic facts live in **Markdown files**, which are the master copy. **SQLite** holds an index that is rebuilt from them, plus the job history. The folder is `<state_dir>/memory` unless `[memory] dir` says otherwise, so it can be a private git repository that another agent can also read.
 
-| Layer | v0.1 Implementation | Ultimate Evolution |
+| Layer | Implementation | Later |
 | :--- | :--- | :--- |
-| **Working Memory** | In-memory active job context + recent chat thread window. | Adds real-time Hyprland active window, clipboard, and recent voice ring buffer. |
-| **Episodic Memory** | `events` and `job_runs` tables + daily compressed summaries. | Adds privacy-filtered desktop activity timeline. |
-| **Semantic Memory** | `memory_facts` table + editable Markdown files (`profile.md`, `interests.md`, `projects/*.md`, `people.md`). | Background nightly consolidation updates facts & weights relevance automatically. |
-| **Procedural Memory** | Reusable workflow definitions & prompt/skill files in `skills/` (version-controlled). | Agent drafts new skills/plugins from repeated tasks and submits PRs for review. |
+| **Working memory** | Active job context and recent chat thread. | Active window, clipboard and voice. |
+| **Episodic memory** | `events`, `jobs` and `job_steps` tables plus daily summaries. Never recalled into prompts. | Searchable past sessions. |
+| **Semantic memory** | `profile.md`, `people.md`, `interests.md`, `projects/*.md`, indexed in `memory_facts` and `memory_fact_history`. | Suggested changes from edited drafts and PR reviews; rechecks of old facts. |
+| **Procedural memory** | Planned: playbooks in the same folder. | Changes kept only if the private test cases still pass. |
+
+### Facts
+A fact is one line with optional details: `source`, `verified` (a date) and `replaced <date>` (an earlier value).
+
+- Changing a value keeps the old one as `replaced` and drops a `verified` date that is older than the change.
+- Removing a line or file removes the fact from the index. A missing memory folder changes nothing.
+- Replaced values are never recalled or returned by search.
+
+### Recall Into Jobs
+Before a job starts, `JobRunner` refreshes the index from the files and adds at most `recall_limit` relevant facts to the prompt, with their source and last-verified date. The facts used are recorded as a `memory.recall` step.
+
+- **Rule-based and repeatable:** the score counts shared word roots, weighted by how rare they are and whether they name the fact. Weak matches are dropped, so a job may receive nothing.
+- **Project filter:** naming a project limits project facts to it and to facts that mention it.
+- **Trust filter:** jobs that start from outside text receive project facts only, never `profile` or `people`. An owner job that reads outside text later keeps the facts it already has; stage 2.2 closes that gap. Episodic records, which may contain outside text, are never recalled.
+- **Known limit:** words with the same meaning but a different root are not matched. A local embedding model is added if the owner's confirmed cases need it.
+
+`paw memory eval <cases.toml>` scores recall against a private case file with a throwaway index.
 
 **Privacy rule:** Secrets (API keys, tokens, passwords) are scrubbed via a redaction filter *before* persistence in logs, memory, or chat transcripts.
 
@@ -304,7 +321,7 @@ Once `v0.1` is running, this repository is added to `allowed_repos` as a managed
 
 ## 8. Built-In Extension Seams for the Ultimate Vision
 
-To ensure we never paint ourselves into a corner for Phases 3–5, `v0.1` establishes these exact seams upfront:
+To ensure we never paint ourselves into a corner for Phases 4–6, `v0.1` establishes these exact seams upfront:
 
 | Ultimate Feature | Seam Established in `v0.1` | Why No Rewrite Is Needed |
 | :--- | :--- | :--- |
