@@ -28,6 +28,8 @@ pub enum IpcRequest {
     RunPrompt {
         prompt: String,
         profile: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
     },
     MemorySearch {
         query: String,

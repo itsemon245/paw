@@ -150,6 +150,7 @@ const MIGRATION_V4: &str = r"
 ALTER TABLE memory_facts ADD COLUMN source TEXT;
 ALTER TABLE memory_facts ADD COLUMN verified_on TEXT;
 ALTER TABLE memory_facts ADD COLUMN in_file INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN workspace TEXT;
 
 CREATE TABLE IF NOT EXISTS memory_fact_history (
     scope TEXT NOT NULL,

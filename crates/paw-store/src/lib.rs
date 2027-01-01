@@ -7,9 +7,10 @@ mod memory_files_tests;
 mod projections;
 mod recall;
 mod schema;
+mod workspaces;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use paw_core::{
@@ -29,8 +30,9 @@ pub use projections::{
     parse_markdown_facts, read_markdown_projections_from_disk, sanitize_project_slug,
     write_markdown_projections_to_disk,
 };
-pub use recall::RecallAudience;
+pub use recall::{RecallAudience, RecallRequest};
 pub use schema::LATEST_SCHEMA_VERSION;
+pub use workspaces::{WORKSPACES_FILE, Workspaces};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -40,6 +42,14 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("invalid persisted value `{value}` for column `{column}`")]
     CorruptData { column: &'static str, value: String },
+    #[error(
+        "memory files `{}` and `{}` are for the same project; merge them into one file",
+        first.display(),
+        second.display()
+    )]
+    DuplicateProjectFiles { first: PathBuf, second: PathBuf },
+    #[error("invalid workspaces.toml: {0}")]
+    InvalidWorkspaces(String),
     #[error("approval `{0}` not found")]
     ApprovalNotFound(Uuid),
     #[error("approval `{0}` cannot transition from `{1:?}`")]
@@ -122,8 +132,9 @@ impl Store {
         let title = self.redactor.redact(&job.title);
         self.conn.execute(
             "INSERT INTO jobs
-             (id, title, status, trust, tainted_by_external, step_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (id, title, status, trust, tainted_by_external, step_count, created_at, updated_at,
+              workspace)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 job.id.to_string(),
                 title,
@@ -133,6 +144,9 @@ impl Store {
                 i64::from(job.step_count),
                 job.created_at.to_rfc3339(),
                 job.updated_at.to_rfc3339(),
+                job.workspace
+                    .as_deref()
+                    .map(|name| self.redactor.redact(name)),
             ],
         )?;
         Ok(())
@@ -141,7 +155,7 @@ impl Store {
     pub fn get_job(&self, id: Uuid) -> Result<Option<Job>, StoreError> {
         self.conn
             .query_row(
-                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at, workspace
                  FROM jobs WHERE id = ?1",
                 params![id.to_string()],
                 row_to_job,
@@ -152,7 +166,7 @@ impl Store {
 
     pub fn list_jobs(&self, limit: usize) -> Result<Vec<Job>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at, workspace
              FROM jobs ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(100)], row_to_job)?;
@@ -243,7 +257,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let interrupted = {
             let mut stmt = tx.prepare(
-                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+                "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at, workspace
                  FROM jobs WHERE status = 'running' ORDER BY updated_at ASC",
             )?;
             let rows = stmt.query_map([], row_to_job)?;
@@ -607,6 +621,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Job, StoreErro
     let step_count_int: i64 = row.get(5)?;
     let created_str: String = row.get(6)?;
     let updated_str: String = row.get(7)?;
+    let workspace: Option<String> = row.get(8)?;
 
     Ok((|| {
         Ok(Job {
@@ -627,6 +642,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Job, StoreErro
             })?,
             created_at: parse_dt("jobs.created_at", &created_str)?,
             updated_at: parse_dt("jobs.updated_at", &updated_str)?,
+            workspace,
         })
     })())
 }

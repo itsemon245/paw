@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use paw_core::Redactor;
-use paw_store::{RecallAudience, Store};
+use paw_store::{RecallAudience, RecallRequest, Store, WORKSPACES_FILE, Workspaces};
 use serde::Deserialize;
 
 /// A private file of real past questions and the facts that should be recalled for them.
@@ -25,6 +25,9 @@ struct RecallCase {
     /// Facts that must not be recalled.
     #[serde(default)]
     forbid: Vec<String>,
+    /// Workspace the question is asked in, as with `paw run --workspace`.
+    #[serde(default)]
+    workspace: Option<String>,
     /// Set by the owner once the expected facts are checked.
     #[serde(default)]
     confirmed: bool,
@@ -75,11 +78,31 @@ fn evaluate(cases_path: &Path, memory_dir: &Path, limit: usize) -> Result<Vec<Ca
         bail!("no facts found in {}", memory_dir.display());
     }
 
+    let workspaces = Workspaces::load(memory_dir)?;
+    for case in &file.cases {
+        if let Some(name) = case
+            .workspace
+            .as_deref()
+            .filter(|name| !workspaces.contains(name))
+        {
+            bail!(
+                "case `{}`: workspace `{name}` is not in {WORKSPACES_FILE}",
+                case.id
+            );
+        }
+    }
+
     file.cases
         .iter()
         .map(|case| {
             let recalled: Vec<String> = store
-                .recall(&case.prompt, RecallAudience::Owner, limit)?
+                .recall(&RecallRequest {
+                    prompt: &case.prompt,
+                    audience: RecallAudience::Owner,
+                    workspace: case.workspace.as_deref(),
+                    workspaces: &workspaces,
+                    limit,
+                })?
                 .iter()
                 .map(|fact| format!("{}/{}", fact.scope, fact.key))
                 .collect();
@@ -136,6 +159,8 @@ mod tests {
             "- **staging**: Staging access needs the VPN\n- **invoices**: Invoices are sent monthly\n",
         )
         .expect("write facts");
+        std::fs::write(dir.join("workspaces.toml"), "company = [\"shop\"]\n")
+            .expect("write workspaces");
         let cases_path = dir.join("cases.toml");
         std::fs::write(&cases_path, cases).expect("write cases");
         (dir, cases_path)
@@ -147,31 +172,42 @@ mod tests {
             r#"
 [[case]]
 id = "hit"
-prompt = "how do I access staging?"
+prompt = "how do I access shop staging?"
 expect = ["project:shop/staging"]
 forbid = ["project:shop/invoices"]
 confirmed = true
 
 [[case]]
 id = "miss"
-prompt = "how do I access staging?"
+prompt = "how do I access shop staging?"
 expect = ["project:shop/invoices"]
 
 [[case]]
 id = "forbidden"
-prompt = "how do I access staging?"
+prompt = "how do I access shop staging?"
 expect = []
 
 [[case]]
 id = "forbidden-extra"
-prompt = "staging access and invoices sent monthly"
+prompt = "shop staging access and invoices sent monthly"
 expect = ["project:shop/staging"]
 forbid = ["project:shop/invoices"]
 
 [[case]]
 id = "unknown"
-prompt = "how do I access staging?"
+prompt = "how do I access shop staging?"
 expect = ["project:shop/typo"]
+
+[[case]]
+id = "workspace"
+prompt = "how do I access staging?"
+workspace = "company"
+expect = ["project:shop/staging"]
+
+[[case]]
+id = "no-workspace"
+prompt = "how do I access staging?"
+expect = []
 
 [[case]]
 id = "nothing"
@@ -198,13 +234,15 @@ expect = []
                     &["should not recall `project:shop/invoices`".to_owned()]
                 ),
                 ("unknown", &["unknown fact `project:shop/typo`".to_owned()]),
+                ("workspace", &[]),
+                ("no-workspace", &[]),
                 ("nothing", &[]),
             ]
         );
         assert!(results[0].confirmed && !results[1].confirmed);
 
-        assert!(run(&cases, &dir, 5, Some(2)).is_ok());
-        assert!(run(&cases, &dir, 5, Some(3)).is_err());
+        assert!(run(&cases, &dir, 5, Some(4)).is_ok());
+        assert!(run(&cases, &dir, 5, Some(5)).is_err());
         assert!(run(&cases, &dir, 5, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

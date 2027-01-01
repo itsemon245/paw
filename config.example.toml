@@ -121,6 +121,7 @@ enabled = [] # e.g. ["briefing", "slack", "worktree-runner"]
 # watched_channels = ["C01234567"]
 # muted_channels = []
 # watched_keywords = ["paw", "staging"]
+# workspace = "company" # from workspaces.toml; without it, jobs started from Slack get no project notes
 
 # Reference Plugin 3 — Isolated Worktree Runner (`plugins/worktree-runner`)
 # [plugins.settings.worktree-runner]

@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{RecallAudience, ReplacedValue, Store};
+use crate::{
+    FactRecord, RecallAudience, RecallRequest, ReplacedValue, Store, Workspaces,
+    read_markdown_projections_from_disk, write_markdown_projections_to_disk,
+};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use paw_core::{MemoryFact, Redactor};
 use uuid::Uuid;
@@ -55,6 +58,23 @@ fn keys(facts: &[MemoryFact]) -> Vec<String> {
         .iter()
         .map(|f| format!("{}/{}", f.scope, f.key))
         .collect()
+}
+
+/// Recall for a job in a workspace that holds every project used in these tests.
+fn recall(store: &Store, prompt: &str, audience: RecallAudience, limit: usize) -> Vec<MemoryFact> {
+    let workspaces = Workspaces::parse(
+        "work = [\"shop\", \"photo-shop\", \"video\", \"infra\", \"paw\", \"paw-core\", \"to-do\"]",
+    )
+    .expect("workspaces");
+    store
+        .recall(&RecallRequest {
+            prompt,
+            audience,
+            workspace: Some("work"),
+            workspaces: &workspaces,
+            limit,
+        })
+        .expect("recall")
 }
 
 #[test]
@@ -122,9 +142,7 @@ fn changed_value_keeps_the_old_one_as_history_and_drops_the_stale_verified_date(
     assert!(!text.contains("verified:"));
     assert_eq!(text.matches("Jobs run on Redis").count(), 1);
 
-    let recalled = store
-        .recall("do jobs run on redis", RecallAudience::Owner, 5)
-        .expect("recall");
+    let recalled = recall(&store, "do jobs run on redis", RecallAudience::Owner, 5);
     assert_eq!(keys(&recalled), ["project:shop/queue"]);
     assert!(!recalled[0].content.contains("Redis"));
     assert_eq!(store.search_memory("redis", 5).expect("search"), []);
@@ -382,6 +400,229 @@ fn history_dates_follow_the_file_and_empty_entries_are_left_alone() {
     assert!(text.contains("- **editor**:\n"));
 }
 
+fn sync(store: &mut Store, dir: &MemoryDir) {
+    store
+        .import_markdown_projections(dir.path(), now())
+        .expect("import");
+    store
+        .export_markdown_projections(dir.path())
+        .expect("export");
+}
+
+fn project_fact(scope: &str) -> MemoryFact {
+    MemoryFact {
+        id: Uuid::new_v4(),
+        scope: scope.into(),
+        key: "queue".into(),
+        content: "Jobs run on Redis".into(),
+        source: None,
+        verified_on: None,
+        source_job_id: None,
+        created_at: now(),
+        updated_at: now(),
+    }
+}
+
+#[test]
+fn a_file_edited_while_the_index_is_being_written_back_is_left_alone() {
+    let dir = MemoryDir::new();
+    let mut store = store();
+    dir.write("profile.md", "- **editor**: Helix\n");
+    dir.write("people.md", "- **alex**: Grants staging access\n");
+    sync(&mut store, &dir);
+
+    let last_read = read_markdown_projections_from_disk(dir.path()).expect("read");
+    store
+        .apply_imported_projections(&last_read, now())
+        .expect("apply");
+    let records = store.list_fact_records().expect("records");
+    let edited = dir.read("profile.md").replace("Helix", "Neovim");
+    dir.write("profile.md", &edited);
+    dir.write("interests.md", "- **music**: Jazz\n");
+    let mut interest = project_fact("interests");
+    interest.key = "film".into();
+    let mut records_with_interest = records.clone();
+    records_with_interest.push(FactRecord {
+        fact: interest,
+        replaced: Vec::new(),
+    });
+
+    let report = write_markdown_projections_to_disk(
+        dir.path(),
+        &records_with_interest,
+        &last_read,
+        &store.redactor(),
+    )
+    .expect("write");
+    store.mark_exported(&records, &report).expect("mark");
+    assert_eq!(dir.read("profile.md"), edited);
+    assert_eq!(dir.read("interests.md"), "- **music**: Jazz\n");
+    assert_eq!(
+        report.skipped_scopes.iter().collect::<Vec<_>>(),
+        ["interests", "profile"]
+    );
+    assert_eq!(report.files_touched, 1);
+
+    sync(&mut store, &dir);
+    let text = dir.read("profile.md");
+    assert!(text.contains("- **editor**: Neovim\n  - replaced 2027-01-02: Helix\n"));
+}
+
+#[test]
+fn a_project_file_deleted_during_the_pass_stays_deleted() {
+    let dir = MemoryDir::new();
+    let mut store = store();
+    dir.write("projects/Shop.md", "- **db**: Postgres\n");
+    let last_read = read_markdown_projections_from_disk(dir.path()).expect("read");
+    store
+        .apply_imported_projections(&last_read, now())
+        .expect("apply");
+    let records = store.list_fact_records().expect("records");
+    fs::remove_file(dir.path().join("projects/Shop.md")).expect("delete");
+
+    let report =
+        write_markdown_projections_to_disk(dir.path(), &records, &last_read, &store.redactor())
+            .expect("write");
+    store.mark_exported(&records, &report).expect("mark");
+    sync(&mut store, &dir);
+    assert!(!dir.path().join("projects/shop.md").exists());
+    assert_eq!(store.list_memory_facts(None).expect("facts"), []);
+}
+
+#[test]
+fn a_fact_waiting_to_be_written_survives_a_skipped_file() {
+    let dir = MemoryDir::new();
+    let mut store = store();
+    dir.write("projects/shop.md", "- **db**: Postgres\n");
+    sync(&mut store, &dir);
+    store
+        .upsert_memory_fact(&project_fact("project:shop"))
+        .expect("new fact");
+    let last_read = read_markdown_projections_from_disk(dir.path()).expect("read");
+    let records = store.list_fact_records().expect("records");
+    let edited = dir.read("projects/shop.md").replace("Postgres", "MySQL");
+    dir.write("projects/shop.md", &edited);
+
+    let report =
+        write_markdown_projections_to_disk(dir.path(), &records, &last_read, &store.redactor())
+            .expect("write");
+    store.mark_exported(&records, &report).expect("mark");
+    sync(&mut store, &dir);
+    let text = dir.read("projects/shop.md");
+    assert!(text.contains("- **db**: MySQL"));
+    assert!(text.contains("- **queue**: Jobs run on Redis"));
+}
+
+#[test]
+fn two_files_for_one_project_are_refused_and_nothing_is_changed() {
+    let dir = MemoryDir::new();
+    let mut store = store();
+    dir.write("projects/shop.md", "- **db**: Postgres\n");
+    sync(&mut store, &dir);
+    let before = dir.read("projects/shop.md");
+    dir.write("projects/Shop.md", "- **queue**: Redis\n");
+
+    let error = store
+        .import_markdown_projections(dir.path(), now())
+        .expect_err("ambiguous files")
+        .to_string();
+    assert!(
+        error.contains("Shop.md") && error.contains("shop.md"),
+        "{error}"
+    );
+    assert!(store.export_markdown_projections(dir.path()).is_err());
+    assert_eq!(dir.read("projects/shop.md"), before);
+    assert_eq!(dir.read("projects/Shop.md"), "- **queue**: Redis\n");
+    assert_eq!(
+        keys(&store.list_memory_facts(None).expect("facts")),
+        ["project:shop/db"]
+    );
+}
+
+#[test]
+fn secrets_in_keys_neither_duplicate_nor_drop_facts() {
+    let dir = MemoryDir::new();
+    let mut store = Store::open_in_memory(Redactor::new([
+        "firstsecretvalue".to_owned(),
+        "secondsecretvalue".to_owned(),
+    ]))
+    .expect("store");
+    dir.write(
+        "profile.md",
+        "- **api_firstsecretvalue**: Alpha\n- **api_secondsecretvalue**: Beta\n",
+    );
+    sync(&mut store, &dir);
+    let first = dir.read("profile.md");
+    sync(&mut store, &dir);
+    assert_eq!(dir.read("profile.md"), first);
+    assert_eq!(first.matches("Alpha").count(), 1, "{first}");
+    assert_eq!(first.matches("Beta").count(), 1, "{first}");
+    assert!(!first.contains("secretvalue"));
+}
+
+#[test]
+fn non_latin_project_names_work_and_unusable_ones_never_become_paths() {
+    let dir = MemoryDir::new();
+    let mut store = store();
+    dir.write("projects/日本語.md", "- **queue**: Jobs run on Redis\n");
+    sync(&mut store, &dir);
+    sync(&mut store, &dir);
+    assert_eq!(
+        keys(&store.list_memory_facts(None).expect("facts")),
+        ["project:日本語/queue"]
+    );
+
+    let inner = dir.path().join("inner");
+    fs::create_dir_all(inner.join("projects")).expect("mkdir");
+    for scope in ["project:../../日本", "project:../.."] {
+        store
+            .upsert_memory_fact(&project_fact(scope))
+            .expect("upsert");
+    }
+    store.export_markdown_projections(&inner).expect("export");
+    let outside: Vec<String> = fs::read_dir(dir.path())
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("name")
+        })
+        .filter(|name| name.contains("日本") || name.starts_with("..."))
+        .collect();
+    assert_eq!(outside, Vec::<String>::new());
+    store
+        .import_markdown_projections(&inner, now())
+        .expect("import");
+    assert!(
+        store
+            .list_memory_facts(None)
+            .expect("facts")
+            .iter()
+            .any(|fact| fact.scope == "project:../..")
+    );
+}
+
+#[test]
+fn details_under_an_ordinary_bullet_are_kept_when_the_block_is_rewritten() {
+    let dir = MemoryDir::new();
+    let mut store = store();
+    dir.write(
+        "profile.md",
+        "<!-- paw:managed:start -->\n- **editor**: Helix\n- a loose note\n  - source: my notebook\n<!-- paw:managed:end -->\n",
+    );
+    sync(&mut store, &dir);
+    sync(&mut store, &dir);
+    let text = dir.read("profile.md");
+    assert_eq!(
+        text.matches("- a loose note\n  - source: my notebook")
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
 #[test]
 fn secrets_are_redacted_from_sources_and_history() {
     let dir = MemoryDir::new();
@@ -436,11 +677,7 @@ fn recall_matches_word_forms_and_limits_to_the_named_project() {
         "how do i connect to staging for photo-shop",
         "PhotoShop: connect to staging?",
     ] {
-        let found = keys(
-            &store
-                .recall(prompt, RecallAudience::Owner, 5)
-                .expect("recall"),
-        );
+        let found = keys(&recall(&store, prompt, RecallAudience::Owner, 5));
         assert!(
             found.contains(&"project:photo-shop/staging_login".to_owned()),
             "{prompt}: {found:?}"
@@ -451,11 +688,12 @@ fn recall_matches_word_forms_and_limits_to_the_named_project() {
         );
     }
 
-    let both = keys(
-        &store
-            .recall("how to connect to staging", RecallAudience::Owner, 5)
-            .expect("recall"),
-    );
+    let both = keys(&recall(
+        &store,
+        "how to connect to staging",
+        RecallAudience::Owner,
+        5,
+    ));
     assert!(both.contains(&"project:photo-shop/staging_login".to_owned()));
     assert!(both.contains(&"project:video/staging_login".to_owned()));
 }
@@ -470,11 +708,12 @@ fn naming_a_project_also_finds_facts_about_it_filed_elsewhere() {
     store
         .import_markdown_projections(dir.path(), now())
         .expect("import");
-    let found = keys(
-        &store
-            .recall("when do photo-shop backups run", RecallAudience::Owner, 5)
-            .expect("recall"),
-    );
+    let found = keys(&recall(
+        &store,
+        "when do photo-shop backups run",
+        RecallAudience::Owner,
+        5,
+    ));
     assert_eq!(found, ["project:infra/photo_shop_backups"]);
 }
 
@@ -488,17 +727,10 @@ fn recall_returns_nothing_when_no_fact_is_relevant() {
         "book a dentist appointment",
         "photo shop",
     ] {
-        let found = store
-            .recall(prompt, RecallAudience::Owner, 5)
-            .expect("recall");
+        let found = recall(&store, prompt, RecallAudience::Owner, 5);
         assert!(found.is_empty(), "{prompt:?}: {:?}", keys(&found));
     }
-    assert_eq!(
-        store
-            .recall("staging", RecallAudience::Owner, 0)
-            .expect("recall"),
-        []
-    );
+    assert_eq!(recall(&store, "staging", RecallAudience::Owner, 0), []);
 }
 
 #[test]
@@ -523,28 +755,22 @@ fn recall_keeps_private_and_untrusted_facts_out() {
             .expect("seed episodic");
     }
 
-    let owner = keys(
-        &store
-            .recall(
-                "staging access password rules rust servers",
-                RecallAudience::Owner,
-                20,
-            )
-            .expect("owner recall"),
-    );
+    let owner = keys(&recall(
+        &store,
+        "staging access password rules rust servers",
+        RecallAudience::Owner,
+        20,
+    ));
     assert!(owner.contains(&"people/alex".to_owned()));
     assert!(owner.iter().all(|k| !k.starts_with("episodic")));
     assert!(owner.iter().all(|k| !k.starts_with("interests")));
 
-    let external = keys(
-        &store
-            .recall(
-                "staging access password rules short replies",
-                RecallAudience::External,
-                20,
-            )
-            .expect("external recall"),
-    );
+    let external = keys(&recall(
+        &store,
+        "staging access password rules short replies",
+        RecallAudience::External,
+        20,
+    ));
     assert_ne!(external, Vec::<String>::new());
     assert!(
         external.iter().all(|k| k.starts_with("project:")),
@@ -579,4 +805,112 @@ fn database_only_facts_survive_the_first_import() {
         .export_markdown_projections(dir.path())
         .expect("export");
     assert!(dir.read("profile.md").contains("- **shell**: Uses zsh"));
+}
+
+#[test]
+fn project_names_match_whole_longest_and_everywhere() {
+    let dir = MemoryDir::new();
+    let mut store = store();
+    dir.write("projects/paw.md", "- **deploy**: Uses systemd\n");
+    dir.write(
+        "projects/paw-core.md",
+        "- **deploy**: The paw-core deploy goes to crates\n",
+    );
+    dir.write("projects/to-do.md", "- **colour**: Blue\n");
+    dir.write(
+        "projects/shop.md",
+        "- **staging**: Needs the VPN\n- **shop_colours**: Green\n- **deploy**: Ansible\n",
+    );
+    sync(&mut store, &dir);
+    let ask = |prompt| keys(&recall(&store, prompt, RecallAudience::Owner, 9));
+
+    assert_eq!(
+        ask("How does paw-core deploy?"),
+        ["project:paw-core/deploy"]
+    );
+    assert_eq!(ask("How does paw deploy?"), ["project:paw/deploy"]);
+    let both = ask("How do paw and paw-core deploy?");
+    assert_eq!(both, ["project:paw/deploy", "project:paw-core/deploy"]);
+    assert_eq!(
+        ask("what do I need to do for staging"),
+        ["project:shop/staging"]
+    );
+    assert_eq!(
+        ask("In shop, how do shop deploys work?"),
+        ["project:shop/deploy"]
+    );
+}
+
+#[test]
+fn project_facts_never_cross_workspaces() {
+    let dir = MemoryDir::new();
+    let mut store = store();
+    dir.write("profile.md", "- **deploy_style**: Likes small deploys\n");
+    dir.write("projects/shop.md", "- **deploy**: Uses Ansible\n");
+    dir.write(
+        "projects/video.md",
+        "- **deploy**: Uses k3s\n- **shop_deploy**: Deploys after shop\n",
+    );
+    dir.write(
+        "projects/bank.md",
+        "- **deploy**: Builds on one VM\n- **shop_note**: The shop deploy is copied from ours\n",
+    );
+    dir.write("projects/garden.md", "- **deploy**: Uses a Raspberry Pi\n");
+    sync(&mut store, &dir);
+    let workspaces =
+        Workspaces::parse("company = [\"shop\", \"video\"]\nclient = [\"bank\"]").expect("parse");
+    let ask = |prompt, audience, workspace| -> Vec<String> {
+        let mut found = keys(
+            &store
+                .recall(&RecallRequest {
+                    prompt,
+                    audience,
+                    workspace,
+                    workspaces: &workspaces,
+                    limit: 9,
+                })
+                .expect("recall"),
+        );
+        found.retain(|key| key.starts_with("project:"));
+        found.sort();
+        found
+    };
+    let owner = RecallAudience::Owner;
+    let external = RecallAudience::External;
+    let company = [
+        "project:shop/deploy",
+        "project:video/deploy",
+        "project:video/shop_deploy",
+    ];
+    let nothing: [&str; 0] = [];
+
+    assert_eq!(ask("why did the deploy fail?", owner, None), nothing);
+    assert_eq!(
+        ask("why did the deploy fail?", owner, Some("company")),
+        company
+    );
+    assert_eq!(
+        ask("why did the shop deploy fail?", owner, None),
+        ["project:shop/deploy", "project:video/shop_deploy"]
+    );
+    assert_eq!(
+        ask("why did the garden deploy fail?", owner, None),
+        ["project:garden/deploy"]
+    );
+    assert_eq!(ask("compare shop and bank deploys", owner, None), nothing);
+    assert_eq!(
+        ask("compare shop and bank deploys", owner, Some("client")),
+        ["project:bank/deploy", "project:bank/shop_note"]
+    );
+    assert_eq!(
+        ask("why did the shop deploy fail?", owner, Some("typo")),
+        nothing
+    );
+
+    assert_eq!(ask("the bank deploy failed", external, None), nothing);
+    assert_eq!(
+        ask("the bank deploy failed", external, Some("company")),
+        nothing
+    );
+    assert_eq!(ask("the deploy failed", external, Some("company")), company);
 }

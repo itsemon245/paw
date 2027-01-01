@@ -1,8 +1,11 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use paw_core::MemoryFact;
 
-use crate::{Store, StoreError};
+use crate::workspaces::Workspace;
+use crate::{Store, StoreError, Workspaces};
 
 const KEY_WEIGHT: f64 = 1.5;
 /// Matches scoring below this share of the best match are usually one shared common word.
@@ -37,6 +40,40 @@ impl RecallAudience {
     }
 }
 
+/// What to recall facts for.
+#[derive(Debug, Clone, Copy)]
+pub struct RecallRequest<'a> {
+    pub prompt: &'a str,
+    pub audience: RecallAudience,
+    /// Workspace chosen for the job. Without one, the projects the owner names decide.
+    pub workspace: Option<&'a str>,
+    pub workspaces: &'a Workspaces,
+    pub limit: usize,
+}
+
+impl RecallRequest<'_> {
+    /// The only workspace whose project facts may be used, or `None` when it is not certain.
+    ///
+    /// Outside text never decides this, because a message could name any project.
+    fn active_workspace(&self, named_projects: &BTreeSet<String>) -> Option<Workspace> {
+        if let Some(name) = self.workspace {
+            return self
+                .workspaces
+                .contains(name)
+                .then(|| Workspace::Named(name.to_owned()));
+        }
+        if self.audience == RecallAudience::External {
+            return None;
+        }
+        let mut named: BTreeSet<Workspace> = named_projects
+            .iter()
+            .map(|project| self.workspaces.of(project))
+            .collect();
+        let first = named.pop_first()?;
+        named.is_empty().then_some(first)
+    }
+}
+
 fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -44,22 +81,59 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Indexes of the words that spell `slug`, so "photo-shop", "Photo Shop" and "photoshop" all match.
-fn find_project_mention(words: &[String], slug: &str) -> Option<std::ops::Range<usize>> {
+/// Every place where the words spell `slug`, so "photo-shop", "Photo Shop" and "photoshop" match.
+fn project_mentions(words: &[String], slug: &str) -> Vec<Range<usize>> {
     let target = self::words(slug).concat();
-    (0..words.len()).find_map(|start| {
-        let mut joined = String::new();
-        for (offset, word) in words[start..].iter().enumerate() {
-            joined.push_str(word);
-            if joined == target {
-                return Some(start..start + offset + 1);
+    (0..words.len())
+        .filter_map(|start| {
+            let mut joined = String::new();
+            for (offset, word) in words[start..].iter().enumerate() {
+                joined.push_str(word);
+                if joined == target {
+                    return Some(start..start + offset + 1);
+                }
+                if !target.starts_with(&joined) {
+                    break;
+                }
             }
-            if !target.starts_with(&joined) {
-                break;
-            }
+            None
+        })
+        .collect()
+}
+
+/// The projects named in `words` and the positions of their names.
+///
+/// The longest name wins where names overlap, and everyday words such as "to do" never count.
+fn find_named_projects(
+    words: &[String],
+    slugs: &BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeSet<usize>) {
+    let mut mentions: Vec<(Range<usize>, &str)> = slugs
+        .iter()
+        .flat_map(|slug| {
+            project_mentions(words, slug)
+                .into_iter()
+                .map(move |span| (span, slug.as_str()))
+        })
+        .filter(|(span, _)| {
+            !words[span.clone()]
+                .iter()
+                .all(|word| STOPWORDS.contains(&word.as_str()))
+        })
+        .collect();
+    mentions.sort_by_key(|(span, _)| (Reverse(span.len()), span.start));
+
+    let mut names = BTreeSet::new();
+    let mut taken: Vec<Range<usize>> = Vec::new();
+    for (span, slug) in mentions {
+        let overlaps = |other: &Range<usize>| span.start < other.end && other.start < span.end;
+        if taken.iter().any(|other| *other != span && overlaps(other)) {
+            continue;
         }
-        None
-    })
+        names.insert(slug.to_owned());
+        taken.push(span);
+    }
+    (names, taken.into_iter().flatten().collect())
 }
 
 /// Reduce a word to a rough root so "deploys", "deployed" and "deployment" compare equal.
@@ -146,36 +220,31 @@ fn as_weight(count: usize) -> f64 {
 }
 
 impl Store {
-    /// Find the few current facts relevant to `prompt` that `audience` may see, best first.
+    /// Find the few current facts relevant to a prompt, best first.
     ///
-    /// Naming a project limits project facts to that project and to facts that mention it.
-    /// Returns nothing rather than weak matches, and never returns episodic records, interests
-    /// or replaced values.
-    pub fn recall(
-        &self,
-        prompt: &str,
-        audience: RecallAudience,
-        limit: usize,
-    ) -> Result<Vec<MemoryFact>, StoreError> {
-        let candidates: Vec<Candidate> = self
-            .list_memory_facts(None)?
+    /// Project facts come from one workspace only. Naming a project also limits them to that
+    /// project and to facts that mention it. Returns nothing rather than weak matches, and never
+    /// returns episodic records, interests or replaced values.
+    pub fn recall(&self, request: &RecallRequest<'_>) -> Result<Vec<MemoryFact>, StoreError> {
+        let facts = self.list_memory_facts(None)?;
+        let projects: BTreeSet<String> = facts
+            .iter()
+            .filter_map(|fact| fact.scope.strip_prefix("project:").map(str::to_owned))
+            .collect();
+        let prompt_words = words(request.prompt);
+        let (named_projects, name_positions) = find_named_projects(&prompt_words, &projects);
+        let active = request.active_workspace(&named_projects);
+        let candidates: Vec<Candidate> = facts
             .into_iter()
-            .filter(|fact| audience.allows(&fact.scope))
+            .filter(|fact| request.audience.allows(&fact.scope))
+            .filter(|fact| match fact.scope.strip_prefix("project:") {
+                Some(project) => active
+                    .as_ref()
+                    .is_some_and(|workspace| request.workspaces.includes(workspace, project)),
+                None => true,
+            })
             .map(Candidate::new)
             .collect();
-
-        let prompt_words = words(prompt);
-        let mut named_projects = BTreeSet::new();
-        let mut name_positions = BTreeSet::new();
-        for slug in candidates
-            .iter()
-            .filter_map(|c| c.fact.scope.strip_prefix("project:"))
-        {
-            if let Some(range) = find_project_mention(&prompt_words, slug) {
-                name_positions.extend(range);
-                named_projects.insert(slug.to_owned());
-            }
-        }
 
         let terms: BTreeSet<String> = prompt_words
             .iter()
@@ -200,7 +269,7 @@ impl Store {
 
         let mut scored: Vec<(f64, MemoryFact)> = candidates
             .into_iter()
-            .filter(|c| concerns_named_project(&c.fact, &named_projects))
+            .filter(|c| concerns_named_project(&c.fact, &named_projects, &projects))
             .filter_map(|c| c.score(&rarity).map(|score| (score, c.fact)))
             .collect();
         scored.sort_by(|a, b| {
@@ -212,14 +281,18 @@ impl Store {
             .map_or(0.0, |(best, _)| best * MIN_SHARE_OF_BEST);
         Ok(scored
             .into_iter()
-            .take(limit)
+            .take(request.limit)
             .take_while(|(score, _)| *score >= cutoff)
             .map(|(_, fact)| fact)
             .collect())
     }
 }
 
-fn concerns_named_project(fact: &MemoryFact, named_projects: &BTreeSet<String>) -> bool {
+fn concerns_named_project(
+    fact: &MemoryFact,
+    named_projects: &BTreeSet<String>,
+    all_projects: &BTreeSet<String>,
+) -> bool {
     let Some(slug) = fact.scope.strip_prefix("project:") else {
         return true;
     };
@@ -227,9 +300,8 @@ fn concerns_named_project(fact: &MemoryFact, named_projects: &BTreeSet<String>) 
         return true;
     }
     let text = words(&format!("{} {}", fact.key, fact.content));
-    named_projects
-        .iter()
-        .any(|name| find_project_mention(&text, name).is_some())
+    let (mentioned, _) = find_named_projects(&text, all_projects);
+    !mentioned.is_disjoint(named_projects)
 }
 
 #[cfg(test)]

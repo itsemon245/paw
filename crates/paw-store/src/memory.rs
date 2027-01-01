@@ -464,7 +464,7 @@ impl Store {
     /// List jobs updated at or after `since` (used by nightly consolidation).
     pub fn list_jobs_since(&self, since: DateTime<Utc>) -> Result<Vec<paw_core::Job>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at
+            "SELECT id, title, status, trust, tainted_by_external, step_count, created_at, updated_at, workspace
              FROM jobs WHERE updated_at >= ?1 ORDER BY updated_at ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![since.to_rfc3339()], crate::row_to_job)?;

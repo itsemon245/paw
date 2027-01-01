@@ -9,6 +9,7 @@ use paw_store::{
     read_markdown_projections_from_disk, write_markdown_projections_to_disk,
 };
 use tokio::sync::Mutex;
+use tracing::info;
 use uuid::Uuid;
 
 use crate::cron::{CronError, CronJobSpec, CronSchedule};
@@ -221,12 +222,18 @@ pub async fn run_memory_consolidation(
     let all_facts = out.all_facts;
     let redactor = out.redactor;
     let (exported, all_facts) = tokio::task::spawn_blocking(move || {
-        write_markdown_projections_to_disk(&export_dir, &all_facts, &redactor)
+        write_markdown_projections_to_disk(&export_dir, &all_facts, &batch, &redactor)
             .map(|report| (report, all_facts))
     })
     .await
     .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))??;
-    store.lock().await.mark_exported(&all_facts)?;
+    if !exported.skipped_scopes.is_empty() {
+        info!(
+            scopes = ?exported.skipped_scopes,
+            "left memory files alone because they were edited during the pass"
+        );
+    }
+    store.lock().await.mark_exported(&all_facts, &exported)?;
 
     Ok(ConsolidationReport {
         day,

@@ -22,6 +22,8 @@ const MANAGED_END: &str = "<!-- paw:managed:end -->";
 pub struct ProjectionSyncReport {
     pub files_touched: usize,
     pub facts_synced: usize,
+    /// Scopes left unwritten because their file changed after it was read.
+    pub skipped_scopes: BTreeSet<String>,
 }
 
 /// An earlier value of a fact and the day it was replaced.
@@ -56,21 +58,29 @@ pub struct ImportedProjectionBatch {
     pub files_touched: usize,
     /// Scope and fact, in file order. A later entry for the same key overrides an earlier one.
     pub facts: Vec<(String, ImportedFact)>,
+    /// Each scope's file as it was read, so a later write can tell whether the owner changed it.
+    files: BTreeMap<String, (PathBuf, String)>,
 }
 
 /// Whether facts in `scope` have a Markdown file as their master copy.
 pub(crate) fn is_file_backed_scope(scope: &str) -> bool {
-    matches!(scope, "profile" | "interests" | "people") || scope.starts_with("project:")
+    matches!(scope, "profile" | "interests" | "people") || project_scope(scope).is_some()
 }
 
-/// Sanitize a project slug into a safe single path component (`[a-z0-9_-]`).
+/// The canonical form of a `project:<name>` scope, or `None` if no file can be named after it.
+fn project_scope(scope: &str) -> Option<String> {
+    let slug = sanitize_project_slug(scope.strip_prefix("project:")?)?;
+    Some(format!("project:{slug}"))
+}
+
+/// Sanitize a project slug into a safe single path component: letters, digits, `-` and `_`.
 pub fn sanitize_project_slug(raw: &str) -> Option<String> {
     let slug: String = raw
         .trim()
         .to_lowercase()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
                 c
             } else {
                 '-'
@@ -205,12 +215,13 @@ fn render_managed_section(records: &[FactRecord], newline: &str) -> String {
     lines.join(newline)
 }
 
-fn strip_managed_fact_lines(section: &str, keys: &BTreeSet<String>) -> String {
+fn strip_managed_fact_lines(section: &str, keys: &BTreeSet<String>, redactor: &Redactor) -> String {
     let mut out = String::with_capacity(section.len());
     let mut inside_promoted = false;
     for line in section.split_inclusive('\n') {
         if let Some((key, value)) = parse_fact_line(line) {
-            inside_promoted = !value.is_empty() && keys.contains(&key);
+            inside_promoted =
+                !value.is_empty() && keys.contains(&sanitize_managed_token(&redactor.redact(&key)));
             if inside_promoted {
                 continue;
             }
@@ -226,23 +237,31 @@ fn strip_managed_fact_lines(section: &str, keys: &BTreeSet<String>) -> String {
 
 /// Lines of a managed section that are neither facts nor their details, such as an owner's note.
 fn unmanaged_lines(managed: &str) -> Vec<&str> {
-    managed
-        .lines()
-        .filter(|line| {
-            !line.trim().is_empty()
-                && !line.contains(MANAGED_START)
-                && !line.contains(MANAGED_END)
-                && parse_fact_line(line)
-                    .is_none_or(|(key, value)| key.is_empty() || value.is_empty())
-                && parse_fact_detail(line).is_none()
-        })
-        .collect()
+    let mut lines = Vec::new();
+    let mut inside_fact = false;
+    for line in managed.lines() {
+        if let Some((key, value)) = parse_fact_line(line) {
+            inside_fact = !key.is_empty() && !value.is_empty();
+            if inside_fact {
+                continue;
+            }
+        } else if !line.starts_with([' ', '\t']) {
+            inside_fact = false;
+        } else if inside_fact && parse_fact_detail(line).is_some() {
+            continue;
+        }
+        if !line.trim().is_empty() && !line.contains(MANAGED_START) && !line.contains(MANAGED_END) {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 fn merge_with_existing_markdown(
     title: &str,
     existing: Option<&str>,
     facts: &[FactRecord],
+    redactor: &Redactor,
 ) -> String {
     let newline = existing.map_or("\n", |s| if s.contains("\r\n") { "\r\n" } else { "\n" });
     let managed = render_managed_section(facts, newline);
@@ -253,8 +272,8 @@ fn merge_with_existing_markdown(
 
     if let Some(current) = existing {
         if let Some((start, end)) = find_managed_span(current) {
-            let before = strip_managed_fact_lines(&current[..start], &managed_keys);
-            let after = strip_managed_fact_lines(&current[end..], &managed_keys);
+            let before = strip_managed_fact_lines(&current[..start], &managed_keys, redactor);
+            let after = strip_managed_fact_lines(&current[end..], &managed_keys, redactor);
             let mut merged = format!("{before}{managed}{after}");
             let misplaced = unmanaged_lines(&current[start..end]);
             if !misplaced.is_empty() {
@@ -266,7 +285,7 @@ fn merge_with_existing_markdown(
             }
             return merged;
         }
-        let cleaned = strip_managed_fact_lines(current, &managed_keys);
+        let cleaned = strip_managed_fact_lines(current, &managed_keys, redactor);
         let trimmed = cleaned.trim_end();
         if !trimmed.is_empty() {
             return format!("{trimmed}{newline}{newline}{managed}{newline}");
@@ -298,7 +317,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn read_existing_if_present(path: &Path) -> Result<Option<String>, StoreError> {
+pub(crate) fn read_existing_if_present(path: &Path) -> Result<Option<String>, StoreError> {
     reject_symlink(path)?;
     match fs::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
@@ -364,13 +383,19 @@ fn projection_files(memory_dir: &Path) -> Result<Vec<(String, PathBuf)>, StoreEr
             }
         }
         entries.sort();
+        let mut by_scope: BTreeMap<String, PathBuf> = BTreeMap::new();
         for path in entries {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Some(slug) = sanitize_project_slug(stem)
+                && let Some(first) = by_scope.insert(format!("project:{slug}"), path.clone())
             {
-                targets.push((format!("project:{slug}"), path));
+                return Err(StoreError::DuplicateProjectFiles {
+                    first,
+                    second: path,
+                });
             }
         }
+        targets.extend(by_scope);
     }
     Ok(targets)
 }
@@ -396,14 +421,19 @@ pub fn read_markdown_projections_from_disk(
                 .facts
                 .extend(facts.into_iter().map(|fact| (scope.clone(), fact)));
         }
+        batch.files.insert(scope, (path, raw));
     }
     Ok(batch)
 }
 
 /// Write redacted Markdown projections to disk without holding any SQLite lock.
+///
+/// A file that differs from what `last_read` saw was edited meanwhile, so it is left alone and
+/// reported in `skipped_scopes`. The next pass reads that edit first.
 pub fn write_markdown_projections_to_disk(
     memory_dir: &Path,
     all_facts: &[FactRecord],
+    last_read: &ImportedProjectionBatch,
     redactor: &Redactor,
 ) -> Result<ProjectionSyncReport, StoreError> {
     ensure_private_dir(memory_dir)?;
@@ -414,48 +444,47 @@ pub fn write_markdown_projections_to_disk(
         fact.scope = redactor.redact(&fact.scope);
         fact.key = redactor.redact(&fact.key);
         fact.content = redactor.redact(&fact.content);
-        let scope = fact
-            .scope
-            .strip_prefix("project:")
-            .and_then(sanitize_project_slug)
-            .map_or_else(|| fact.scope.clone(), |slug| format!("project:{slug}"));
-        by_scope.entry(scope).or_default().push(record);
+        if is_file_backed_scope(&fact.scope) {
+            let scope = project_scope(&fact.scope).unwrap_or_else(|| fact.scope.clone());
+            by_scope.entry(scope).or_default().push(record);
+        }
     }
 
     let existing_paths: BTreeMap<String, PathBuf> =
         projection_files(memory_dir)?.into_iter().collect();
     let mut report = ProjectionSyncReport::default();
-    for (scope, filename, title) in [
-        ("profile", "profile.md", "Profile"),
-        ("interests", "interests.md", "Interests"),
-        ("people", "people.md", "People"),
-    ] {
-        if let Some(facts) = by_scope.get(scope) {
-            let path = memory_dir.join(filename);
-            let existing = read_existing_if_present(&path)?;
-            let rendered = merge_with_existing_markdown(title, existing.as_deref(), facts);
-            atomic_write_private(&path, &redactor.redact(&rendered))?;
-            report.files_touched += 1;
-            report.facts_synced += facts.len();
-        }
-    }
-
     for (scope, facts) in &by_scope {
-        if let Some(slug) = scope.strip_prefix("project:") {
-            let path = existing_paths
-                .get(scope)
-                .cloned()
-                .unwrap_or_else(|| memory_dir.join("projects").join(format!("{slug}.md")));
-            let existing = read_existing_if_present(&path)?;
-            let title = format!("Project: {slug}");
-            let rendered = merge_with_existing_markdown(&title, existing.as_deref(), facts);
-            atomic_write_private(&path, &redactor.redact(&rendered))?;
-            report.files_touched += 1;
-            report.facts_synced += facts.len();
+        let (file_name, title) = match scope.strip_prefix("project:") {
+            Some(slug) => (format!("projects/{slug}.md"), format!("Project: {slug}")),
+            None => (format!("{scope}.md"), capitalized(scope)),
+        };
+        let path = existing_paths
+            .get(scope)
+            .cloned()
+            .unwrap_or_else(|| memory_dir.join(file_name));
+        let existing = read_existing_if_present(&path)?;
+        let unchanged = match last_read.files.get(scope) {
+            Some((read_path, text)) => *read_path == path && existing.as_ref() == Some(text),
+            None => existing.is_none(),
+        };
+        if !unchanged {
+            report.skipped_scopes.insert(scope.clone());
+            continue;
         }
+        let rendered = merge_with_existing_markdown(&title, existing.as_deref(), facts, redactor);
+        atomic_write_private(&path, &redactor.redact(&rendered))?;
+        report.files_touched += 1;
+        report.facts_synced += facts.len();
     }
 
     Ok(report)
+}
+
+fn capitalized(word: &str) -> String {
+    let mut letters = word.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
 }
 
 impl Store {
@@ -471,15 +500,25 @@ impl Store {
         let report = ProjectionSyncReport {
             files_touched: batch.files_touched,
             facts_synced: batch.facts.len(),
+            skipped_scopes: BTreeSet::new(),
         };
         if !batch.folder_found {
             return Ok(report);
         }
 
         let mut incoming: BTreeMap<(String, String), ImportedFact> = BTreeMap::new();
+        let mut written_as: HashMap<(String, String), &str> = HashMap::new();
         for (scope, raw) in &batch.facts {
             let mut fact = self.redact_imported_fact(raw);
-            let id = (self.redactor.redact(scope), fact.key.clone());
+            let mut id = (self.redactor.redact(scope), fact.key.clone());
+            // Different keys can look the same once their secrets are hidden; number the later ones.
+            for number in 2.. {
+                if written_as.get(&id).is_none_or(|key| *key == raw.key) {
+                    break;
+                }
+                id.1 = format!("{}-{number}", fact.key);
+            }
+            written_as.insert(id.clone(), &raw.key);
             if let Some(overridden) = incoming.remove(&id) {
                 fact.replaced.extend(overridden.replaced);
             }
@@ -611,7 +650,13 @@ impl Store {
     }
 
     /// Record that `records` were written to files, so deleting their line later forgets them.
-    pub fn mark_exported(&mut self, records: &[FactRecord]) -> Result<(), StoreError> {
+    ///
+    /// Scopes the write skipped stay unmarked.
+    pub fn mark_exported(
+        &mut self,
+        records: &[FactRecord],
+        written: &ProjectionSyncReport,
+    ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         {
             let mut mark_fact = tx.prepare(MARK_FACT_IN_FILE)?;
@@ -620,7 +665,9 @@ impl Store {
                  WHERE scope = ?1 AND key = ?2 AND content = ?3 AND in_file = 0",
             )?;
             for FactRecord { fact, replaced } in records {
-                if !is_file_backed_scope(&fact.scope) {
+                let redacted = self.redactor.redact(&fact.scope);
+                let scope = project_scope(&redacted).unwrap_or(redacted);
+                if !is_file_backed_scope(&scope) || written.skipped_scopes.contains(&scope) {
                     continue;
                 }
                 mark_fact.execute(params![fact.scope, fact.key])?;
@@ -700,9 +747,11 @@ impl Store {
         &mut self,
         memory_dir: &Path,
     ) -> Result<ProjectionSyncReport, StoreError> {
+        let last_read = read_markdown_projections_from_disk(memory_dir)?;
         let all_facts = self.list_fact_records()?;
-        let report = write_markdown_projections_to_disk(memory_dir, &all_facts, &self.redactor)?;
-        self.mark_exported(&all_facts)?;
+        let report =
+            write_markdown_projections_to_disk(memory_dir, &all_facts, &last_read, &self.redactor)?;
+        self.mark_exported(&all_facts, &report)?;
         Ok(report)
     }
 

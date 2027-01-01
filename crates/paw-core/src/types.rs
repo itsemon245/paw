@@ -150,6 +150,10 @@ pub struct Job {
     pub step_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Workspace whose project notes the job may use. Jobs without one rely on the projects named
+    /// in the owner's prompt.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 impl Job {
@@ -164,6 +168,7 @@ impl Job {
             step_count: 0,
             created_at: now,
             updated_at: now,
+            workspace: None,
         }
     }
 }

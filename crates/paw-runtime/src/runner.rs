@@ -13,7 +13,10 @@ use paw_llm::{
     StreamCallback,
 };
 use paw_policy::{AuthorizationContext, BudgetSnapshot, PolicyDecision, PolicyEngine};
-use paw_store::{RecallAudience, Store, StoreError, read_markdown_projections_from_disk};
+use paw_store::{
+    RecallAudience, RecallRequest, Store, StoreError, WORKSPACES_FILE, Workspaces,
+    read_markdown_projections_from_disk,
+};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -137,9 +140,15 @@ impl JobRunner {
             return Ok(None);
         };
         let dir = memory.dir.clone();
-        let files = tokio::task::spawn_blocking(move || read_markdown_projections_from_disk(&dir))
-            .await
-            .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+        let (files, workspaces) = tokio::task::spawn_blocking(move || {
+            (
+                read_markdown_projections_from_disk(&dir),
+                Workspaces::load(&dir),
+            )
+        })
+        .await
+        .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+        let mut problems = Vec::new();
 
         let mut store = self.store.lock().await;
         match files {
@@ -148,35 +157,65 @@ impl JobRunner {
             }
             Err(err) => {
                 warn!(job_id = %job.id, error = %err, "memory files unreadable; using the last index");
+                problems.push(format!("used the last index because {err}"));
             }
+        }
+        let workspaces = workspaces.unwrap_or_else(|err| {
+            warn!(job_id = %job.id, error = %err, "workspaces unreadable; treating every project as separate");
+            problems.push(err.to_string());
+            Workspaces::default()
+        });
+        if let Some(name) = job
+            .workspace
+            .as_deref()
+            .filter(|name| !workspaces.contains(name))
+        {
+            warn!(job_id = %job.id, workspace = %name, "unknown workspace; using no project notes");
+            problems.push(format!(
+                "no project notes: workspace `{name}` is not in {WORKSPACES_FILE}"
+            ));
         }
         let audience = if job.tainted_by_external || job.trust == TrustLevel::ExternalUntrusted {
             RecallAudience::External
         } else {
             RecallAudience::Owner
         };
-        let facts = store.recall(prompt, audience, memory.limit)?;
-        if facts.is_empty() {
+        let facts = store.recall(&RecallRequest {
+            prompt,
+            audience,
+            workspace: job.workspace.as_deref(),
+            workspaces: &workspaces,
+            limit: memory.limit,
+        })?;
+        if facts.is_empty() && problems.is_empty() {
             return Ok(None);
         }
         let used: Vec<String> = facts
             .iter()
             .map(|fact| format!("{}/{}", fact.scope, fact.key))
             .collect();
+        let summary = std::iter::once(if used.is_empty() {
+            "used no facts".to_owned()
+        } else {
+            format!("used {} facts: {}", used.len(), used.join(", "))
+        })
+        .chain(problems.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("; ");
         let next_step = job.step_count.saturating_add(1);
         store.append_job_step(&JobStep {
             id: Uuid::new_v4(),
             job_id: job.id,
             step_index: next_step,
             tool_name: MEMORY_RECALL_STEP.into(),
-            args_json: serde_json::json!({ "facts": used }).to_string(),
-            output_summary: format!("used {} facts: {}", used.len(), used.join(", ")),
+            args_json: serde_json::json!({ "facts": used, "problems": problems }).to_string(),
+            output_summary: summary,
             cost_usd: 0.0,
             latency_ms: 0,
             created_at: now,
         })?;
         job.step_count = next_step;
-        Ok(Some(render_memory_notes(&facts)))
+        Ok((!facts.is_empty()).then(|| render_memory_notes(&facts)))
     }
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
@@ -1228,7 +1267,12 @@ mod tests {
         });
         store.lock().await.create_job(&job).expect("create job");
         let outcome = runner
-            .run_job(job.id, "fast", "Who grants staging access?", fixed_now())
+            .run_job(
+                job.id,
+                "fast",
+                "Who grants staging access for shop?",
+                fixed_now(),
+            )
             .await
             .expect("run job");
         assert!(matches!(outcome, JobRunOutcome::Completed { .. }));
@@ -1251,6 +1295,8 @@ mod tests {
             "- **staging**: Staging access needs the VPN\n- **invoices**: Sent monthly\n",
         )
         .expect("write project");
+        std::fs::write(dir.join("workspaces.toml"), "company = [\"shop\"]\n")
+            .expect("write workspaces");
 
         let (prompt, steps) =
             run_with_memory(&dir, Job::new("ask", TrustLevel::OwnerDirect), 5).await;
@@ -1267,8 +1313,12 @@ mod tests {
         assert_eq!(steps[1].step_index, 2);
 
         for job in [
-            Job::new("from slack", TrustLevel::ExternalUntrusted),
             Job {
+                workspace: Some("company".into()),
+                ..Job::new("from slack", TrustLevel::ExternalUntrusted)
+            },
+            Job {
+                workspace: Some("company".into()),
                 tainted_by_external: true,
                 ..Job::new("tainted", TrustLevel::OwnerDirect)
             },
@@ -1279,6 +1329,13 @@ mod tests {
             assert!(!prompt.contains("alex"));
         }
 
+        let outside = Job::new("from slack", TrustLevel::ExternalUntrusted);
+        let (prompt, _) = run_with_memory(&dir, outside, 5).await;
+        assert_eq!(
+            prompt, None,
+            "outside text must not choose its own workspace"
+        );
+
         let (prompt, steps) =
             run_with_memory(&dir, Job::new("ask", TrustLevel::OwnerDirect), 0).await;
         assert_eq!(prompt, None);
@@ -1288,6 +1345,42 @@ mod tests {
         let (prompt, _) =
             run_with_memory(&missing, Job::new("ask", TrustLevel::OwnerDirect), 5).await;
         assert_eq!(prompt, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn workspace_mistakes_withhold_project_notes_and_show_in_the_job_log() {
+        let dir = std::env::temp_dir().join(format!("paw-runner-workspace-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("projects")).expect("mkdir");
+        std::fs::write(
+            dir.join("projects/shop.md"),
+            "- **staging**: Staging access needs the VPN\n",
+        )
+        .expect("write project");
+        std::fs::write(dir.join("workspaces.toml"), "company = [\"shop\"]\n")
+            .expect("write workspaces");
+
+        let typo = Job {
+            workspace: Some("compny".into()),
+            ..Job::new("ask", TrustLevel::OwnerDirect)
+        };
+        let (prompt, steps) = run_with_memory(&dir, typo.clone(), 5).await;
+        assert_eq!(prompt, None);
+        assert_eq!(steps[0].tool_name, MEMORY_RECALL_STEP);
+        assert!(
+            steps[0]
+                .output_summary
+                .contains("`compny` is not in workspaces.toml")
+        );
+
+        std::fs::write(dir.join("workspaces.toml"), "company = [").expect("break workspaces");
+        let company = Job {
+            workspace: Some("company".into()),
+            ..typo
+        };
+        let (prompt, steps) = run_with_memory(&dir, company, 5).await;
+        assert_eq!(prompt, None);
+        assert!(steps[0].output_summary.contains("invalid workspaces.toml"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -166,8 +166,12 @@ async fn dispatch_request(request: IpcRequest, ctx: &Arc<DaemonContext>) -> IpcR
                 message: err.to_string(),
             },
         },
-        IpcRequest::RunPrompt { prompt, profile } => match ctx
-            .submit_and_spawn_job(&prompt, profile, TrustLevel::OwnerDirect)
+        IpcRequest::RunPrompt {
+            prompt,
+            profile,
+            workspace,
+        } => match ctx
+            .submit_and_spawn_job(&prompt, profile, TrustLevel::OwnerDirect, workspace)
             .await
         {
             Ok(job) => IpcResponse::JobSubmitted { job },
@@ -295,13 +299,15 @@ mod tests {
             &IpcRequest::RunPrompt {
                 prompt: "check staging".into(),
                 profile: None,
+                workspace: Some("company".into()),
             },
         )
         .await;
         assert!(matches!(submitted, IpcResponse::JobSubmitted { .. }));
 
         let listed = send_recv(&mut client, &IpcRequest::ListJobs { limit: 10 }).await;
-        assert!(matches!(listed, IpcResponse::Jobs { ref jobs } if jobs.len() == 1));
+        assert!(matches!(listed, IpcResponse::Jobs { ref jobs }
+            if jobs.len() == 1 && jobs[0].workspace.as_deref() == Some("company")));
 
         server_handle.abort();
         let _ = fs::remove_file(&sock_path);
@@ -380,6 +386,7 @@ mod tests {
             &IpcRequest::RunPrompt {
                 prompt: format!("deploy using {secret} to staging"),
                 profile: None,
+                workspace: None,
             },
         )
         .await;

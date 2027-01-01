@@ -90,6 +90,9 @@ enum Command {
         prompt: String,
         #[arg(short, long)]
         profile: Option<String>,
+        /// Workspace from `workspaces.toml` whose project notes the job may use.
+        #[arg(short, long)]
+        workspace: Option<String>,
     },
     /// Search hybrid memory or trigger memory consolidation.
     Memory {
@@ -110,7 +113,7 @@ enum MemoryAction {
     Consolidate,
     /// Score recall against a private file of real questions. Works without `pawd`.
     Eval {
-        /// TOML file with `[[case]]` entries: `id`, `prompt`, `expect`, `forbid`, `confirmed`.
+        /// TOML file with `[[case]]` entries: `id`, `prompt`, `expect`, `forbid`, `workspace`, `confirmed`.
         cases: PathBuf,
         /// Memory folder to test. Defaults to the one in the configuration.
         #[arg(long)]
@@ -163,7 +166,15 @@ fn main() -> Result<()> {
         },
         Command::Reject { id, reason } => IpcRequest::Reject { id, reason },
         Command::Cancel { job_id } => IpcRequest::CancelJob { job_id },
-        Command::Run { prompt, profile } => IpcRequest::RunPrompt { prompt, profile },
+        Command::Run {
+            prompt,
+            profile,
+            workspace,
+        } => IpcRequest::RunPrompt {
+            prompt,
+            profile,
+            workspace,
+        },
         Command::Memory {
             action: MemoryAction::Search { query, limit },
         } => IpcRequest::MemorySearch { query, limit },
