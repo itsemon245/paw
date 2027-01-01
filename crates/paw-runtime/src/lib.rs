@@ -33,7 +33,7 @@ pub use consolidation::{
 pub use cron::{CronError, CronJobSpec, CronSchedule, CronScheduler};
 pub use paw_llm::{ProposedToolCall, StreamCallback};
 pub use router::{FastPathRouter, FastPathRule, FastRouteDecision};
-pub use runner::{JobRunOutcome, JobRunner, JobRunnerError};
+pub use runner::{JobRunOutcome, JobRunner, JobRunnerError, MemoryRecall};
 
 /// SQLite-backed `SeenItemStore` adapter injected into decoupled plugins (e.g. `briefing`).
 pub struct StoreSeenAdapter {
@@ -123,10 +123,12 @@ pub struct Runtime {
     pub bus: EventBus,
     pub cron: Arc<Mutex<CronScheduler>>,
     pub plugins: PluginRegistry,
+    memory: Option<MemoryRecall>,
 }
 
 impl Runtime {
     /// Initialize a runtime backed by an isolated in-memory store (for `--self-check` and tests).
+    /// It never reads the owner's memory files.
     pub fn new_in_memory(config: PawConfig, redactor: Redactor) -> Result<Self, StoreError> {
         let store = Store::open_in_memory(redactor)?;
         Ok(Self::from_store(config, store))
@@ -139,7 +141,13 @@ impl Runtime {
         redactor: Redactor,
     ) -> Result<Self, StoreError> {
         let store = Store::open(db_path, redactor)?;
-        Ok(Self::from_store(config, store))
+        let memory = MemoryRecall {
+            dir: config.memory_dir(),
+            limit: config.memory.recall_limit,
+        };
+        let mut runtime = Self::from_store(config, store);
+        runtime.memory = Some(memory);
+        Ok(runtime)
     }
 
     fn from_store(config: PawConfig, store: Store) -> Self {
@@ -160,6 +168,7 @@ impl Runtime {
             bus,
             cron,
             plugins: PluginRegistry::new(),
+            memory: None,
         }
     }
 
@@ -220,6 +229,9 @@ impl Runtime {
             Arc::clone(&self.brain),
         );
         runner.register_tools(self.plugins.tools());
+        if let Some(memory) = &self.memory {
+            runner.enable_memory(memory.clone());
+        }
         runner
     }
 }

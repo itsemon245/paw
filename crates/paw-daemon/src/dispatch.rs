@@ -552,18 +552,14 @@ impl DaemonContext {
         markdown
     }
 
-    /// Run a memory consolidation ("sleep pass") against `<state_dir>/memory`.
+    /// Run a memory consolidation ("sleep pass") against the configured memory folder.
     pub async fn consolidate_memory(
         &self,
         lookback_hours: i64,
     ) -> anyhow::Result<paw_runtime::ConsolidationReport> {
-        let memory_dir = std::path::PathBuf::from(paw_core::expand_tilde(
-            &self.runtime.config.daemon.state_dir,
-        ))
-        .join("memory");
         Ok(paw_runtime::run_memory_consolidation(
             &self.runtime.store,
-            &memory_dir,
+            &self.runtime.config.memory_dir(),
             lookback_hours,
             Utc::now(),
         )

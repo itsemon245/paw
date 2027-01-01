@@ -24,6 +24,11 @@ allowed_repos = [
     # "~/Projects/paw",
 ]
 
+# Markdown memory files are the master copy of what paw knows; SQLite is only an index.
+[memory]
+# dir = "~/Projects/paw-memory" # defaults to "<state_dir>/memory"; can be a private git repository
+recall_limit = 5 # most facts added to one job's prompt; 0 turns recall off
+
 # Multi-surface remote interaction hub
 [channels.telegram]
 enabled = false
@@ -101,7 +106,7 @@ enabled = [] # e.g. ["briefing", "slack", "worktree-runner"]
 # Reference Plugin 1 — Personalized Briefing (`plugins/briefing`)
 # [plugins.settings.briefing]
 # schedules = ["0 8 * * *", "0 20 * * *"]
-# interests_path = "~/.local/share/paw/memory/interests.md"
+# interests_path = "~/.local/share/paw/memory/interests.md" # set this too if you change [memory] dir
 # max_items = 15
 # [[plugins.settings.briefing.feeds]]
 # name = "rust_blog"
